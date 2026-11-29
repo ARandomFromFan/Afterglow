@@ -69,8 +69,8 @@ struct Pool {
 };
 uint64_t mem_rec_value = 0, mem_completed = 0;   // (the recording being made, and the GPU's progress)
 std::atomic<uint64_t> mem_rec_newest{0};   // (the highest value any thread has begun recording)
-static bool memo_stamp_on() {   // (RX_VK_MEMO_STAMP: the memo-hit stamp and the retire bound below)
-    static const bool on = getenv("RX_VK_MEMO_STAMP") != nullptr;
+static bool memo_stamp_on() {   // (RX_VK_MEMO_STAMP=0 turns off the memo-hit stamp and the retire bound below)
+    static const bool on = !getenv("RX_VK_MEMO_STAMP") || atoi(getenv("RX_VK_MEMO_STAMP")) != 0;
     return on;
 }
 
