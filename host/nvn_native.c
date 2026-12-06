@@ -695,6 +695,36 @@ NV(nvnTextureInitialize) {
     memcpy(o->layout, b->layout, 8);
     nvn_tex_layout(&o->d, &o->L);
     o->gpu = b->pool ? b->pool->gpu + (uint64_t)b->off : 0;
+    {   /* (T124) log-only, no behaviour change: what each placement leaves of the texture pool. The game sub-allocates
+           that pool itself and refuses a request before it reaches here, so a pool that has run out shows up as
+           placements that leave almost no spare, or as one that runs past the pool's end (a texture the renderer cannot
+           resolve). Only the pool the knob grows: the small 0x222c000 pool takes the window's three textures, the real
+           one is 2 GiB (0x82f30000, +400 MiB with the knob). One line names it, then the first tight placement and every
+           100th, with the running count. */
+        static long placed, tight;
+        static int told;
+        if (b->pool && b->pool->magic == NVN_MAGIC('P', 'O', 'O', 'L') && b->pool->size >= (2ull << 30) && o->off >= 0) {
+            const uint64_t end = (uint64_t)o->off + (uint64_t)o->L.size, cap = (uint64_t)b->pool->size;
+            const int over = end > cap;
+            placed++;
+            if (!told) {
+                told = 1;
+                hos_log("nvn: texpool: watching the %#llx B pool at GPU %#llx, first placement leaves %#llx B after a "
+                        "%ux%ux%u %#llx B texture; HOS_TEXPOOL_EXTRA_MB=400 grows it",
+                        (unsigned long long)cap, (unsigned long long)b->pool->gpu, (unsigned long long)(over ? 0 : cap - end),
+                        o->d.width, o->d.height, o->d.depth, (unsigned long long)o->L.size);
+            }
+            if (over || cap - end < (32u << 20)) {
+                tight++;
+                if (tight == 1 || tight % 100 == 0)
+                    hos_log("nvn: texpool %s: %ld tight of %ld placements, pool %#llx B, %#llx B spare after a "
+                            "%ux%ux%u %#llx B texture; HOS_TEXPOOL_EXTRA_MB=400 grows the pool",
+                            over ? "OVERRUN" : "nearly full", tight, placed, (unsigned long long)cap,
+                            (unsigned long long)(over ? 0 : cap - end), o->d.width, o->d.height, o->d.depth,
+                            (unsigned long long)o->L.size);
+            }
+        }
+    }
     if (b->pkg_data) {   /* packaged data: copied into the storage (a CPU write the dirty tracking sees) */
         if (!o->gpu || !nvn_gpu_write(o->gpu, GP(b->pkg_data), o->L.size)) die("packaged texture data without storage");
     }
