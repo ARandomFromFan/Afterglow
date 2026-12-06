@@ -253,8 +253,36 @@ def build_texpool_extra_chunk(gen_dir, hook_dir, hooked=None):
     return {base: dst}
 
 
+JOBS_MEM_PER_JOB_GB = 1.8
+
+
+def jobs_memcap(jobs, meminfo_path=None):
+    """Clamp jobs to MemAvailable/1.8 GB when AFTERGLOW_JOBS_MEMCAP=1 (T75), like host_picker.jobs_for_mem."""
+    if os.environ.get("AFTERGLOW_JOBS_MEMCAP", "0").strip().lower() in ("", "0", "false", "no", "off"):
+        return jobs
+    path = meminfo_path or os.environ.get("AFTERGLOW_MEMINFO", "/proc/meminfo")
+    avail = None
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) / (1024 * 1024)
+                    break
+    except (OSError, ValueError):
+        avail = None
+    if avail is None:
+        print(f"[build] jobs memcap: no MemAvailable in {path}, keeping -j {jobs}")
+        return jobs
+    cap = max(1, int((avail - 1) / JOBS_MEM_PER_JOB_GB))
+    effective = max(1, min(jobs, cap))
+    if effective != jobs:
+        print(f"[build] jobs memcap: MemAvailable {avail:.1f} GB -> -j {effective} (requested {jobs})")
+    return effective
+
+
 def main():
     args = parse_args()
+    args.jobs = jobs_memcap(args.jobs)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'third_party', 'a64-kit', 'tools'))
     import toolchain
