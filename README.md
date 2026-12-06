@@ -109,6 +109,7 @@ The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS`
 - `HOS_WINDOW_MODE=0|1|2`: window mode (0 = windowed default, 1 = borderless fullscreen, 2 = exclusive fullscreen; `HOS_FULLSCREEN=1` maps to borderless).
 - `HOS_WINDOW_SIZE=0|1|2|3`: windowed mode resolution (0 = 1280x720 default, 1 = 1920x1080, 2 = 2560x1440, 3 = 3840x2160; applies on restart).
 - `HOS_LIVE_RESIZE=1`: the Window size and Resolution rows then apply while the game runs; without it they apply on restart.
+- `HOS_UW_KEEP_RSW=1|2`: with the ultrawide scene on, keep the UI band at the game's own width (=1) or widen only the picture band to the scene width (=2, the UI page stays inside the 16:9 band); default off, `HOS_RENDER_SIZE_W` still wins.
 - `RX_VK_PRESENT_MODE=0|1|2`: presentation mode (0 = Auto/mailbox default, 1 = VSync/FIFO, 2 = Uncapped/immediate; `RX_VK_FIFO` and `RX_VK_IMMEDIATE` override).
 - `RX_VK_UPSCALE=0|1|2`: upscaling filter (0 = off, 1 = Catmull-Rom, 2 = Lanczos).
 - `RX_VK_MEMO_STAMP=0`: turns off the bind-memo stamp, which marks a buffer's pool in use on a memo hit so a pool merge cannot free memory the GPU is still reading (on by default).

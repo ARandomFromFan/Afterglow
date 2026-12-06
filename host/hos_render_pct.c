@@ -234,12 +234,25 @@ ENTRY_HOOK(0x848fe074) {
     return 0;
 }
 
+/* (POP19) HOS_UW_KEEP_RSW=1|2: keep the UI band at the game's own width (=1) or widen only the picture band to the scene width (=2). Default off; HOS_RENDER_SIZE_W still wins. */
+static int uw_keep_rsw(void) {   /* 0 off; 1 keep the game's width on every band; 2 widen band 0 only (POP18) */
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HOS_UW_KEEP_RSW");
+        v = e ? atoi(e) : 0;
+        if (v < 0 || v > 2) v = 0;
+    }
+    return v;
+}
+
 /* (U3b-8) HOS_RENDER_SIZE_W=<w>: widen renderer's computed width (x22+288) before layer descriptors are built. */
 static int render_size_w_value(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("HOS_RENDER_SIZE_W");
-        v = e ? atoi(e) : (ultrawide_mode() >= 1 ? ultrawide_width() : 0);
+        if (e) v = atoi(e);                                                     /* an explicit width always wins */
+        else if (ultrawide_mode() >= 1 && uw_keep_rsw()) v = 0;                 /* (POP17) keep the game's own width */
+        else v = (ultrawide_mode() >= 1 ? ultrawide_width() : 0);
         if (v < 64 || v > 8192) v = 0;
     }
     return v;
@@ -247,14 +260,21 @@ static int render_size_w_value(void) {
 
 ENTRY_HOOK(0x841501e0) {
     if (c->x[30] != 0x8414BB50ull) return 0;
-    const int sw = render_size_w_value();
+    int sw = render_size_w_value();
+    const int mode = uw_keep_rsw();
+    /* (POP18) =2: the picture band (index 0) gets the picture width, every other band keeps the game's own. */
+    if (!sw && mode == 2 && c->x[22] && G32(c->x[22] + 328) == 0) sw = ultrawide_width();
     if (!sw || !c->x[22]) return 0;
     const uint64_t r = c->x[22];
     const uint32_t w = G32(r + 288), h = G32(r + 292);
     if (!w || !h || w == (uint32_t)sw) return 0;
     G32(r + 288) = (uint32_t)sw;
     static uint32_t last;
-    if (last != (uint32_t)sw) { last = (uint32_t)sw; hos_log("render size: %ux%u -> %d (HOS_RENDER_SIZE_W)", w, h, sw); }
+    if (last != (uint32_t)sw) {
+        last = (uint32_t)sw;
+        hos_log("render size: %ux%u -> %d (HOS_%s, band #%u)", w, h, sw,
+                mode == 2 ? "UW_KEEP_RSW=2" : "RENDER_SIZE_W", G32(r + 328));
+    }
     return 0;
 }
 
