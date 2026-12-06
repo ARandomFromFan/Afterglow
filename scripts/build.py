@@ -343,6 +343,62 @@ def build_hooked_chunks(gen_dir, hook_dir, hooks, located=None):
     return out
 
 
+# ---- HOS_FIX_A62=5 (default off): guard the +320 deref in f_84452280 and the slot+8 call in f_84568500
+A62_FIX5_SITES = (
+    # (chunk marker, needle, inserted text, label)
+    ("void f_84452280(Ctx *__restrict", "L_8445385c:;",
+     "    if (hos_a62_fix5_sub(c)) { goto L_8445388c; }\n", "sub L_8445385c (NULL +320)"),
+    ("void f_84568500(Ctx *__restrict", "c->x[2]=recomp_load64(c,c->x[20] + 22480);",
+     "    if (hos_a62_fix5_vcall(c)) { goto L_845686c8; }\n", "vcall :226807 (NULL 0x57d0)"),
+)
+
+
+def build_a62_fix5_chunks(gen_dir, hook_dir, already=None):
+    """{chunk basename: spliced copy} for the chunks holding f_84452280 and f_84568500."""
+    already = dict(already or {})
+    out = {}
+    for marker, needle, text, label in A62_FIX5_SITES:
+        src = None
+        for f in sorted(os.listdir(gen_dir)):
+            if not (f.startswith("code_") and f.endswith(".c")):
+                continue
+            p = os.path.join(gen_dir, f)
+            with open(p, errors="replace") as fh:
+                if marker in fh.read():
+                    src = p
+                    break
+        if src is None:
+            sys.exit("A62 fix5: no chunk defines %r in %s" % (marker, gen_dir))
+        base = os.path.splitext(os.path.basename(src))[0]
+        src = already.get(base, src)
+        with open(src, errors="replace") as fh:
+            lines = fh.read().splitlines(keepends=True)
+        if any("hos_a62_fix5_" in l for l in lines):
+            sys.exit("A62 fix5: %s already carries a splice" % src)
+        inc = next((i for i, l in enumerate(lines) if l.startswith("#include")), None)
+        if inc is None:
+            sys.exit("A62 fix5: no #include in %s" % src)
+        protos = "int hos_a62_fix5_sub(Ctx *c);\nint hos_a62_fix5_vcall(Ctx *c);\n"
+        lines.insert(inc + 1, protos)
+        hits = [i for i, l in enumerate(lines) if l.strip() == needle]
+        if len(hits) != 1:
+            sys.exit("A62 fix5: %d matches for %r in %s (need 1)" % (len(hits), needle, src))
+        if needle.endswith(":;"):
+            # the guard goes right after the label, so both entries into L_8445385c (:270563 and the
+            # :270570 load that faults) pass it; that is the placement CRASH76 arms 77b/77c ran.
+            lines.insert(hits[0] + 1, text)
+        else:
+            lines.insert(hits[0], text)
+        os.makedirs(hook_dir, exist_ok=True)
+        dst = os.path.join(hook_dir, base + ".c")
+        with open(dst, "w") as fh:
+            fh.write("/* A62 fix5 (%s) in %s */\n" % (label, os.path.basename(src)))
+            fh.writelines(lines)
+        print("A62 fix5: %s (from %s): %s" % (os.path.basename(dst), os.path.basename(src), label))
+        out[base] = dst
+    return out
+
+
 def find_static_libatomic(pkg_libs):
     # Locate static libatomic.a from wt/env.sh toolchain; fail if missing, no store scans
     gcc_dir = os.environ.get("HOS_GCC_DIR", "/nix/store/rp1zq1p0rjfdg99rb2cfs14871y6cqaj-gcc-16.2.0")
@@ -497,6 +553,8 @@ def main():
                                             located=located)
     # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB is set.
     hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), hooked_chunks))
+    # HOS_FIX_A62=5 (default off): the NULL view field inside f_84568500, in a copy of its chunk.
+    hooked_chunks.update(build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), hooked_chunks))
 
     # Collect source files
     chunk_srcs = sorted([

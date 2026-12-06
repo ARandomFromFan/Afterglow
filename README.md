@@ -123,6 +123,7 @@ The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS`
 - `HOS_PAD_TYPE=0|1|2|3`: which pad's marks those hints use: 0 = Auto (follows the controller), 1 = Xbox / PC, 2 = PlayStation, 3 = Switch. It is the Controls page's Controller type row, which keeps a player's pick in `afterglow_options.ini`.
 - `HOS_LIVE_HANDHELD=1`: the Handheld profile row applies while the game runs, instead of on restart (off by default).
 - `HOS_HANDHELD_OPT=1`: shows the Handheld profile row, which is hidden by default: this game renders the same size docked and handheld, so the row changes nothing you see.
+- `HOS_FIX_A62=5`: guards the two NULL dereferences behind the chapel cutscene crash by taking the game's own empty-device and skip paths; off by default, hits logged as `[A62FIX5 hit #n]`.
 - `RX_VK_LIVE_ROBUST=1`: the Robust buffers row then applies without a restart, on a device with `VK_EXT_pipeline_robustness` and robust buffer access 2; off, it applies on restart (a device without them keeps the restart either way).
 
 The Ultrawide row (`ultrawide=` in `afterglow_options.ini`) has two modes for now: 0 off, 2 the monitor's shape with a centred 16:9 HUD and menus. A stored 1 is read as 2. It applies on restart.
