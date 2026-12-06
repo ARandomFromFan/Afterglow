@@ -127,6 +127,12 @@ The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS`
 
 The Ultrawide row (`ultrawide=` in `afterglow_options.ini`) has two modes for now: 0 off, 2 the monitor's shape with a centred 16:9 HUD and menus. A stored 1 is read as 2. It applies on restart.
 
+`HOS_TEXPOOL_EXTRA_MB=<n>`, off unless set, grows the texture pool by n MiB so the texture allocations a wide render size
+runs out of stop being refused (they show as white textures): 400 is the tested value, at about 1 GB more VRAM
+and about 2% off the frame rate (44.4 against 43.6 fps, three paired 200 s corridor runs).
+`HOS_GFPOOL_EXTRA_MB=<n>` grows the Gameface pool the same way: 8 is the tested value (one 200 s run, 3440x1440 mode 1).
+Both knobs grow into the same 592 MiB tail behind the last pool, and are refused together when their sum is over it.
+
 `HOS_MOVIE_PILLARBOX=1` pillarboxes the game's pre-rendered movies on a screen wider than 16:9: a movie frame goes in a centred 16:9 rectangle, the scene keeps the whole width. The renderer knows a movie by the game's steady reads of a `romfs:/movie/` file (a read within the last 750 ms, cleared when the file closes), so no decoder is needed. Off by default.
 
 `HOS_GPARAM_FX=1` enables the effect overrides: the knob only turns the feature on, and the four `afterglow_options.ini` keys decide what is forced, each `1` by default for the game's own value and `0` to turn that effect off (`fx_vignette`, `fx_ca`, `fx_dof`, `fx_motion_blur`). With every key at `1` nothing is forced and no cache is written. At startup the host decodes the drawparam gparams, forces the keyed fields to 0 and serves the re-wrapped files from `<user>/gparam_fx`, so the game data itself is never modified. The cache is rebuilt only when a key or a source file changes. With the knob set, the overlay's Graphics page (`F1`) carries a row for each of the four keys, and the pick is read at the next boot, when the cache is built.

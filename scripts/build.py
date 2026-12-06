@@ -200,6 +200,59 @@ def find_static_libatomic(pkg_libs):
     )
 
 
+TEXPOOL_FUNC = "void f_81c11d30("
+TEXPOOL_ANCHOR = "recomp_store32_sp(c,c->x[31] + 480,c->x[8]);"
+
+
+def build_texpool_extra_chunk(gen_dir, hook_dir, hooked=None):
+    """{chunk basename: spliced copy} for the chunk that holds f_81c11d30: the texture-pool size knob.
+    The call lands after the last of the 13 descriptor stores, inert unless HOS_TEXPOOL_EXTRA_MB is set."""
+    src = text = None
+    for f in sorted(os.listdir(gen_dir)):
+        if not (f.startswith("code_") and f.endswith(".c")):
+            continue
+        p = os.path.join(gen_dir, f)
+        with open(p, errors="replace") as fh:
+            t = fh.read()
+        if TEXPOOL_FUNC in t:
+            base = os.path.splitext(f)[0]
+            if hooked and base in hooked:   # (IN77) this chunk already carries an ENTRY_HOOK splice: splice into that
+                p = hooked[base]            # copy, or the call is dropped from the object that is compiled (CR? 020)
+                with open(p, errors="replace") as fh:
+                    t = fh.read()
+            src, text = p, t
+            break
+    if src is None:
+        sys.exit("texpool knob: no chunk defines f_81c11d30 in %s" % gen_dir)
+    lines = text.splitlines(keepends=True)
+    heads = [i for i, l in enumerate(lines) if TEXPOOL_FUNC in l and l.rstrip().endswith("{")]  # definitions only
+    if len(heads) != 1:
+        sys.exit("texpool knob: %d definitions of f_81c11d30 in %s" % (len(heads), src))
+    head = heads[0]
+    end = next((i for i in range(head + 1, len(lines)) if lines[i].startswith("}")), len(lines))
+    hits = [i for i in range(head, end) if TEXPOOL_ANCHOR in lines[i]]
+    if len(hits) != 1:
+        sys.exit("texpool knob: %d anchor lines, need exactly 1, in %s" % (len(hits), src))
+    lines.insert(hits[0] + 1, "  hos_texpool_extra_splice(c);\n")
+    base = os.path.splitext(os.path.basename(src))[0]
+    os.makedirs(hook_dir, exist_ok=True)
+    dst = os.path.join(hook_dir, base + ".c")
+    inc_end = 0                                                            # (IN77) after the includes of either copy:
+    for i in range(min(len(lines), 60)):                                   # a hooked copy starts with a stamp line, so
+        if lines[i].startswith("#include"):                                # the old "skip leading #include" loop would
+            inc_end = i + 1                                                # put the prototype above #include "a64.h"
+    while inc_end < len(lines) and (lines[inc_end].startswith("#pragma") or lines[inc_end].strip() == ""):
+        inc_end += 1
+    with open(dst, "w") as fh:
+        fh.write("/* texture-pool size knob in %s */\n" % os.path.basename(src))
+        fh.writelines(lines[:inc_end])
+        fh.write("void hos_texpool_extra_splice(Ctx *c);\n")
+        fh.writelines(lines[inc_end:])
+    print("texpool knob: f_81c11d30 -> %s (from %s, anchor at line %d)"
+          % (os.path.basename(dst), os.path.basename(src), hits[0] + 1))
+    return {base: dst}
+
+
 def main():
     args = parse_args()
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -235,6 +288,8 @@ def main():
     entry_hooks = collect_entry_hooks([args.host, os.path.join(args.host, "posix")])
     if entry_hooks:
         hooked_chunks = build_hooked_chunks(gen_dir, os.path.join(build_dir, "gen_hooked"), entry_hooks)
+    # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB is set.
+    hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), hooked_chunks))
 
     # Collect source files
     chunk_srcs = sorted([
