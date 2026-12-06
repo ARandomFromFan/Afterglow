@@ -10,6 +10,7 @@
                 HOS_NVN_CONTINUE=1 (go on past nvnBootstrapLoader). */
 #include "hos.h"
 #include "hos_paths.h"
+#include "gparam_fx.h"
 #include "../gpu/vk/vk_api.h"
 #include <math.h>
 #include <stdio.h>
@@ -496,6 +497,7 @@ static int game_main(int argc, char **argv) {
     if (getenv("HOS_TRACE")) hos_trace = atoi(getenv("HOS_TRACE"));
     if (!hos_user_dir) hos_user_dir = "user";
     CreateDirectoryA(hos_user_dir, NULL);
+    gparam_fx_prepare();   /* HOS_GPARAM_FX: write the effect toggles' gparams into <user>/gparam_fx first */
     if (!reserve_guest()) {
         fprintf(stderr, "cannot reserve the guest window\n");
         return 1;

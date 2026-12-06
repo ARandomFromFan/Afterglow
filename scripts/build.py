@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 import env
+import build_vk
+import re
 
 def parse_args():
     env_opt = os.environ.get("BUILD_CHUNK_OPT", "O2").upper()
@@ -75,6 +77,104 @@ def needs_build(src, obj, force=False):
     return False
 
 
+# ---- ENTRY_HOOK(addr) (host/hos.h:44-47): splice `if (entry_0x<addr>(c)) return;` into the lifted function --------
+# The hook body is ordinary host code (the macro makes `int entry_0x<addr>(Ctx *c)`); build.py only has to call it at
+# the function's entry. The chunk is copied to <build>/sa/gen_hooked/, the call is inserted there, and the copy is
+# compiled under the original object name, so one chunk recompiles and the link order does not move.
+ENTRY_HOOK_RE = re.compile(r"^\s*ENTRY_HOOK\(\s*(0x[0-9a-fA-F]{1,8})\s*\)")
+
+
+def collect_entry_hooks(host_dirs):
+    """{addr: "file:line"} for every ENTRY_HOOK(0x........) in the host sources (never in a header or a #define)."""
+    hooks = {}
+    for d in host_dirs:
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".c"):
+                continue
+            path = os.path.join(d, f)
+            try:
+                with open(path, errors="replace") as fh:
+                    for i, line in enumerate(fh, 1):
+                        if line.lstrip().startswith("#"):
+                            continue
+                        m = ENTRY_HOOK_RE.match(line)
+                        if m:
+                            addr = int(m.group(1), 16)
+                            if addr in hooks:
+                                sys.exit(f"ENTRY_HOOK(0x{addr:08x}): defined twice, {hooks[addr]} and {path}:{i}")
+                            hooks[addr] = f"{path}:{i}"
+            except OSError:
+                continue
+    return hooks
+
+
+def locate_entry_functions(gen_dir, addrs):
+    """{addr: (file, line)}: the one code_*.c that defines void f_<addr>(Ctx *...). Hard error on 0 or >1."""
+    if not addrs:
+        return {}
+    pat = "^void f_(%s)\\(" % "|".join("%08x" % a for a in addrs)
+    chunks = [os.path.join(gen_dir, f) for f in sorted(os.listdir(gen_dir))
+              if f.startswith("code_") and f.endswith(".c")]
+    r = subprocess.run(["grep", "-n", "-H", "-E", pat] + chunks, capture_output=True, text=True)
+    found = {}
+    for line in r.stdout.splitlines():
+        path, _, rest = line.partition(":")
+        num, _, body = rest.partition(":")
+        m = re.match(r"void f_([0-9a-f]{8})\(", body)
+        if m and body.rstrip().endswith("{"):        # (a definition: declarations end with ");")
+            found.setdefault(int(m.group(1), 16), []).append((path, int(num)))
+    out = {}
+    for addr in addrs:
+        hits = found.get(addr, [])
+        if len(hits) != 1:
+            sys.exit(f"ENTRY_HOOK(0x{addr:08x}): expected one definition of f_{addr:08x} in {gen_dir}, "
+                     f"found {len(hits)}: {hits}")
+        out[addr] = hits[0]
+    return out
+
+
+def build_hooked_chunks(gen_dir, hook_dir, hooks):
+    """{chunk basename: spliced copy} for the chunks that carry an entry hook."""
+    located = locate_entry_functions(gen_dir, sorted(hooks))
+    os.makedirs(hook_dir, exist_ok=True)
+    by_chunk = {}
+    for addr, (path, line) in located.items():
+        by_chunk.setdefault(path, []).append((addr, line))
+    out = {}
+    for path, entries in by_chunk.items():
+        base = os.path.splitext(os.path.basename(path))[0]
+        dst = os.path.join(hook_dir, base + ".c")
+        stamp = "/* build.py v3: %s from %s (%d bytes) */" % (
+            " ".join("ENTRY_HOOK(0x%08x)" % a for a, _ in sorted(entries)),
+            os.path.basename(path), os.path.getsize(path))
+        fresh = False
+        try:
+            with open(dst) as fh:
+                fresh = fh.readline().rstrip("\n") == stamp and os.path.getmtime(dst) >= os.path.getmtime(path)
+        except OSError:
+            pass
+        if not fresh:
+            with open(path, errors="replace") as fh:
+                lines = fh.read().splitlines(keepends=True)
+            for addr, line in sorted(entries, reverse=True):      # (back to front: the line numbers stay valid)
+                head = lines[line - 1]
+                if not head.rstrip().endswith("{"):
+                    sys.exit(f"ENTRY_HOOK(0x{addr:08x}): {path}:{line} is not a one-line function head: {head!r}")
+                lines[line - 1:line] = ["int entry_0x%08x(Ctx *c);\n" % addr,
+                                         head,
+                                         "  if (entry_0x%08x(c)) return;\n" % addr]
+            with open(dst, "w") as fh:
+                fh.write(stamp + "\n")
+                fh.writelines(lines)
+            os.utime(dst)                                          # (newer than the .o: exactly this chunk rebuilds)
+        out[base] = dst
+        print(f"ENTRY_HOOK: {', '.join('0x%08x' % a for a, _ in sorted(entries))} -> {os.path.basename(dst)} "
+              f"(from {os.path.basename(path)})")
+    return out
+
+
 def find_static_libatomic(pkg_libs):
     # Locate static libatomic.a from wt/env.sh toolchain; fail if missing, no store scans
     gcc_dir = os.environ.get("HOS_GCC_DIR", "/nix/store/rp1zq1p0rjfdg99rb2cfs14871y6cqaj-gcc-16.2.0")
@@ -128,6 +228,14 @@ def main():
         os.makedirs(obj_dir, exist_ok=True)
     exe_path = os.path.join(args.work, "duskbloods_game.exe" if win else "duskbloods_game")
 
+    # ENTRY_HOOK(addr) (host/hos.h:44-47): a host function called at the entry of a lifted function. The chunk that
+    # holds f_<addr> is copied under build/sa/gen_hooked and the call is spliced into the copy, so exactly that one
+    # chunk recompiles (needs_build sees the copy) and the object name, hence the link order, is unchanged.
+    hooked_chunks = {}
+    entry_hooks = collect_entry_hooks([args.host, os.path.join(args.host, "posix")])
+    if entry_hooks:
+        hooked_chunks = build_hooked_chunks(gen_dir, os.path.join(build_dir, "gen_hooked"), entry_hooks)
+
     # Collect source files
     chunk_srcs = sorted([
         os.path.join(gen_dir, f) for f in os.listdir(gen_dir)
@@ -153,6 +261,18 @@ def main():
             if win and f not in ("display_sdl.c", "linux_stubs.c"):
                 continue
             host_srcs.append(os.path.join(posix_dir, f))
+
+    # C++: the vendored Kraken decoder and its C door (host/gparam_fx_ooz.cpp, third_party/ooz)
+    host_cpp = []
+    for f in sorted(os.listdir(args.host)):
+        if f.endswith(".cpp"):
+            host_cpp.append(os.path.join(args.host, f))
+    ooz_dir = os.path.join(os.path.dirname(args.host), "third_party", "ooz")
+    ooz_srcs = []
+    if os.path.isdir(ooz_dir):
+        for f in sorted(os.listdir(ooz_dir)):
+            if f.endswith(".cpp"):
+                ooz_srcs.append(os.path.join(ooz_dir, f))
 
     pkg_cflags = []
     pkg_libs = []
@@ -209,14 +329,15 @@ def main():
     if fma3_on:
         print("Build: A64_FPX_FMA3 enabled (-mfma -ffp-contract=off)")
         chunk_cflags += ["-mfma", "-ffp-contract=off"]
-    for s in chunk_srcs:
-        base = os.path.splitext(os.path.basename(s))[0]
+    for src in chunk_srcs:
+        base = os.path.splitext(os.path.basename(src))[0]
+        src = hooked_chunks.get(base, src)      # (ENTRY_HOOK: the spliced copy, same object name)
         o = os.path.join(obj_dir, base + ".o")
         cmd = cc_bin + chunk_cflags + [
             "-MD", "-MF", o + ".d",
-            "-c", s, "-o", o
+            "-c", src, "-o", o
         ]
-        all_jobs.append((cmd, s, o))
+        all_jobs.append((cmd, src, o))
 
     # 2. Gen helpers
     for s in gen_helper_srcs:
@@ -244,11 +365,27 @@ def main():
             *([] if win else ["-I" + os.path.join(args.host, "posix")]),
             "-I" + os.path.join(os.path.dirname(args.host), "third_party", "stb"),
             *(["-D_WIN32_WINNT=0x0A00"] if win else ["-D_GNU_SOURCE"]),
+            build_vk.version_flag(os.path.dirname(os.path.abspath(args.host))),   # (the log's first line names the
+            # same build the menu's header does: the host is <repo>/host)
         ] + wt_flags + pkg_cflags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
         ]
         all_jobs.append((cmd, s, o))
+
+    # 4. C++ (the ooz decoder half): kraken.cpp carries its own main(), renamed so it does not clash
+    for s_cpp in host_cpp + ooz_srcs:
+        base = "cpp_" + os.path.splitext(os.path.basename(s_cpp))[0]
+        o = os.path.join(obj_dir, base + ".o")
+        cpp_cflags = ["-O2", "-g0", "-std=c++17", "-fno-exceptions", "-fno-rtti",
+                      "-I" + ooz_dir, "-I" + args.host, "-I" + gen_dir]
+        if s_cpp in ooz_srcs:
+            cpp_cflags.append("-Dmain=ooz_vendored_main_unused")
+        cmd = cxx_bin + cpp_cflags + wt_flags + [
+            "-MD", "-MF", o + ".d",
+            "-c", s_cpp, "-o", o
+        ]
+        all_jobs.append((cmd, s_cpp, o))
 
     # Filter needed compilations
     to_compile = []
@@ -318,7 +455,7 @@ def main():
     t_link = time.time()
     res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
-        # A failed link leaves the previous binary in place: say so loudly, on stdout as well as stderr, and
+        # ld.lld deletes the output on a failed link: say so loudly, on stdout as well as stderr, and
         # name the usual cause. 98% of these are a shell without the toolchain (see $D/wt/env.sh).
         detail = (res.stderr or "") + (res.stdout or "")
         note = ""

@@ -57,6 +57,13 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Components used: the host's `libssl`/`libcrypto` (found with `pkg-config openssl`, linked by `scripts/build.py`) as the TLS implementation behind the `nn::ssl` HLEs in `host/nn_ssl.c`.
 - Notice: OpenSSL is linked, not vendored or modified. It is used only for the game's own client connections to loopback test servers, with this project's test CA; the system trust store is never loaded.
 
+## ooz (Kraken decompressor)
+- Source: https://github.com/powzix/ooz, the "Kraken decompressor for Windows" by Powzix (0503806)
+- License: GNU General Public License v3.0 (GPL-3.0); compatible with this project's GPL-3.0-or-later
+- Components vendored: `third_party/ooz/kraken.cpp`, `bitknit.cpp` and `lzna.cpp`, unmodified. `third_party/ooz/stdafx.h` is this project's own stand-in for the MSVC precompiled header they expect (Windows types, SSE2 include, the MSVC intrinsics and the timing calls its command-line half mentions).
+- Use: decoding the game's KRAK-compressed `param/drawparam` gparams at startup when `HOS_GPARAM_FX` asks for an effect toggle, then re-wrapping the patched payload as a stored-block Kraken stream (`host/gparam_fx.c`). The decoder's own `main()` is compiled but unused (renamed at build time); `host/gparam_fx_ooz.cpp` is the only C++ in the host.
+- Notice: Linking ooz subjects the resulting binary to GPL-3.0 terms, which this project already is.
+
 ## playDB-CNT
 - Source: https://github.com/sikoGD/playDB-CNT
 - License: Unlicensed / Proprietary (no license file present).

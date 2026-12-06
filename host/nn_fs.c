@@ -6,6 +6,7 @@
    hos_romfs_dir and hos_user_dir are set by hos_main.c. Reads are positional (ReadFile with an offset), so any number
    of guest threads can read one file at once. Results: switchbrew "Error codes" (module 2 = fs). */
 #include "hos.h"
+#include "gparam_fx.h"
 #include <stdio.h>
 #include <stdlib.h>
 #define WIN32_LEAN_AND_MEAN
@@ -246,6 +247,13 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
                 hos_log("fs: OpenFile(%s): from the overlay", g);
                 snprintf(path, sizeof path, "%s", alt);
             }
+        }
+    }
+    if (!want_write) {   /* HOS_GPARAM_FX: the effect toggles' re-wrapped drawparam gparams (gparam_fx_cache.c) */
+        char alt[MAX_PATH];
+        if (gparam_fx_override(g, alt, sizeof alt)) {
+            hos_log("fs: OpenFile(%s): from the gparam_fx cache", g);
+            snprintf(path, sizeof path, "%s", alt);
         }
     }
     /* (afterglow: the host's file calls block, so the virtual core goes to another thread meanwhile, as

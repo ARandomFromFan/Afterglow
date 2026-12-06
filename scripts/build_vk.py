@@ -40,11 +40,20 @@ def translator_stamp(repo, flags=()):
         total += len(data)
     return int.from_bytes(h.digest()[:8], "little"), len(files), total
 
+def source_fingerprint(repo):
+    """8 hex digits over the translator sources' contents: the build's name, and the same in both binaries."""
+    stamp, _, _ = translator_stamp(repo, ())
+    return "%08x" % (stamp & 0xFFFFFFFF)
+
+def version_flag(repo):
+    """The -D for AFTERGLOW_VERSION: what the menu's header and the log's first line print (vk_menu.cpp, hos_main.c)."""
+    return '-DAFTERGLOW_VERSION="build %s"' % source_fingerprint(repo)
+
 def stamp_flags(flags, repo):
     """Code-changing flags only: drop include paths, the prefix map and the stamp itself, so tree location does not matter."""
     root = os.path.abspath(repo)
     return [f.replace(root, "src") for f in flags
-            if not f.startswith(("-I", "-DAFTERGLOW_SHADER_STAMP", "-ffile-prefix-map"))]
+            if not f.startswith(("-I", "-DAFTERGLOW_SHADER_STAMP", "-DAFTERGLOW_VERSION", "-ffile-prefix-map"))]
 
 def parse_args():
     p = argparse.ArgumentParser(description="Compile Afterglow Vulkan backend (afterglow_vk.so)")
@@ -187,6 +196,8 @@ def main():
     else:
         print(f"shader stamp 0x{stamp:016x} (the translator's {stamp_files} sources, {stamp_bytes} bytes, and its flags)")
     cxx_flags.append(f"-DAFTERGLOW_SHADER_STAMP=0x{stamp:016x}ull")
+    cxx_flags.append(version_flag(args.repo))   # (the build's name, which the menu's header prints; not in the stamp)
+    print("afterglow " + version_flag(args.repo).split('"')[1])
 
     c_flags = [
         "clang", "-O2", "-g0", "-fPIC", "-D_GNU_SOURCE", "-Wno-everything",

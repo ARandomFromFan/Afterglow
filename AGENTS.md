@@ -23,7 +23,7 @@ python3 scripts/build_vk.py   # afterglow_vk.so
 python3 scripts/build.py      # duskbloods_game
 ```
 
-- "Successfully linked" is the only success signal. A failed link prints `*** LINK FAILED ***` and leaves the old binary in place, so a run after it tests stale code. Check the banner every time.
+- "Successfully linked" is the only success signal. A failed link prints `*** LINK FAILED ***` and ld.lld deletes the output, so no binary is left behind; a run from an older copy tests stale code. Check the banner every time.
 - Without lld the error is `invalid linker name in argument '-fuse-ld=lld'`; do not drop `-fuse-ld=lld`.
 - Touching the shader translator (`gpu/vk/eden/`, `gpu/vk/sirit/`) rebuilds most of the renderer's objects.
 - `scripts/lift.py` regenerates all lifted C and is slow. Rerun it only after a lifter change.

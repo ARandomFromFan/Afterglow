@@ -43,12 +43,15 @@ void _hle_impl_##sym(Ctx *c)
 #endif
 /* ENTRY_HOOK(0x0xxxxxxx) { ... }: runs at the entry of the lifted guest function at that address (8 hex digits),
    with its arguments in c; return 1 when it handled the call (the function then returns at once, x0 is the result),
-   0 to run the function as usual. No script splices the call in yet: add it to the lifted code by hand, or it never runs. */
+   0 to run the function as usual. build.py splices the call in: it reads this macro line, copies the chunk that
+   holds the lifted function and puts `if (entry_0x<addr>(c)) return;` at its entry. The macro line is what it looks
+   for, so a hand-written entry_0x... function is never called (ENTRY_HOOK_SYM: build.py does not splice it). */
 #define ENTRY_HOOK(addr) int entry_##addr(Ctx *c)
 #define ENTRY_HOOK_SYM(sym) int entry_sym_##sym(Ctx *c)
 /* SPLICE_AFTER(0x0xxxxxxx, "text") { ... }: runs inside the lifted guest function at that address, right after the
    first line of its lifted C that contains the text (a game patch in the middle of a function: c holds the guest
-   registers there). Not spliced automatically yet either: add the call by hand. One per function. */
+   registers there). build.py does not splice this one: add the call to the lifted code by hand, or it never runs.
+   One per function. */
 #define SPLICE_AFTER(addr, anchor) void splice_##addr(Ctx *c)
 /* SPLICE_AFTER_EACH(0x0xxxxxxx, "text") { ... }: the same after every line of that function with the text */
 #define SPLICE_AFTER_EACH(addr, anchor) void splice_##addr(Ctx *c)
