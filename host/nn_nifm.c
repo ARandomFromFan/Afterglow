@@ -1,5 +1,10 @@
 #include "hos.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#else
 #include <netinet/in.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 

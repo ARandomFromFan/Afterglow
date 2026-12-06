@@ -73,7 +73,7 @@ void mf_av1_decode(void *m, const uint8_t *data, size_t n, int64_t pts, mf_av1_p
 void mf_av1_flush(void *m);
 void mf_av1_close(void *m);
 
-typedef struct {
+typedef struct Dec {
     AVCodecContext *ctx;
     void *mf;                        /* (afterglow) an AV1 decoder on Media Foundation instead of ctx */
     AVPacket *pkt;

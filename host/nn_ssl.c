@@ -22,10 +22,18 @@
 #include <string.h>
 #include <pthread.h>
 #include <errno.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <windows.h>
+SOCKET nn_socket_win_handle(int fd);
+int nn_socket_set_nonblock(int fd, int nb, int *prev_nb);
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -222,9 +230,13 @@ static int ssl_timeout_ms(void) {
 }
 
 static int64_t ssl_now_ms(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
 }
 
 static void ssl_log_ssl_error(const char *what) {
@@ -236,14 +248,38 @@ static void ssl_log_ssl_error(const char *what) {
 }
 
 static int ssl_set_nonblock(int fd, int *saved) {
+#ifdef _WIN32
+    return nn_socket_set_nonblock(fd, 1, saved);
+#else
     *saved = fcntl(fd, F_GETFL, 0);
     if (*saved < 0) return -1;
     if ((*saved & O_NONBLOCK) == 0 && fcntl(fd, F_SETFL, *saved | O_NONBLOCK) < 0) return -1;
     return 0;
+#endif
 }
 
 static void ssl_restore_flags(int fd, int saved) {
+#ifdef _WIN32
+    if (saved == 0) nn_socket_set_nonblock(fd, 0, NULL);
+#else
     if (saved >= 0 && (saved & O_NONBLOCK) == 0) fcntl(fd, F_SETFL, saved);
+#endif
+}
+
+static int ssl_wait_fd(int fd, short ev, int timeout_ms) {
+#ifdef _WIN32
+    SOCKET s = nn_socket_win_handle(fd);
+    if (s == INVALID_SOCKET) return -1;
+    WSAPOLLFD p = { .fd = s, .events = ev, .revents = 0 };
+    return WSAPoll(&p, 1, timeout_ms);
+#else
+    for (;;) {
+        struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
+        int pr = poll(&p, 1, timeout_ms);
+        if (pr < 0 && errno == EINTR) continue;
+        return pr;
+    }
+#endif
 }
 
 /* the SDK's Read/Write/Peek take (conn, buf, u32* outCount, u32 size) but the lifted bodies only prove
@@ -323,9 +359,8 @@ static int ssl_io_connect(SSL *ssl, int fd) {
         if (!ev) return -1;
         int64_t left = deadline - ssl_now_ms();
         if (left <= 0) return -2;
-        struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
-        int pr = poll(&p, 1, (int)left);
-        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        int pr = ssl_wait_fd(fd, ev, (int)left);
+        if (pr < 0) return -1;
         if (pr == 0) return -2;
     }
 }
@@ -343,9 +378,8 @@ static int ssl_io_read(SSL *ssl, int fd, void *buf, uint32_t size, int peek) {
         if (!ev) return -1;
         int64_t left = deadline - ssl_now_ms();
         if (left <= 0) return -2;
-        struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
-        int pr = poll(&p, 1, (int)left);
-        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        int pr = ssl_wait_fd(fd, ev, (int)left);
+        if (pr < 0) return -1;
         if (pr == 0) return -2;
     }
 }
@@ -362,9 +396,8 @@ static int ssl_io_write(SSL *ssl, int fd, const void *buf, uint32_t size) {
         if (!ev) return -1;
         int64_t left = deadline - ssl_now_ms();
         if (left <= 0) return -2;
-        struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
-        int pr = poll(&p, 1, (int)left);
-        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        int pr = ssl_wait_fd(fd, ev, (int)left);
+        if (pr < 0) return -1;
         if (pr == 0) return -2;
     }
 }
@@ -615,7 +648,11 @@ HLE(nnsslConnectionSetSocketDescriptor) {
     if (cn) {
         cn->fd = fd;
         if (fd >= 0 && fd < 1024) s_conn_by_fd[fd] = (int)(cn - s_conn);
+        #ifdef _WIN32
+        if (SSL_set_fd(cn->ssl, (int)nn_socket_win_handle(fd)) != 1) ssl_log_ssl_error("SSL_set_fd");
+#else
         if (SSL_set_fd(cn->ssl, fd) != 1) ssl_log_ssl_error("SSL_set_fd");
+#endif
     }
     pthread_mutex_unlock(&s_lock);
     hos_log("ssl: SetSocketDescriptor(fd=%d) -> 0 (guest fd == host fd)", fd);

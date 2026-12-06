@@ -2,7 +2,7 @@
 
 A native PC port of *The Duskbloods*, made by static recompilation. The game's AArch64 code is lifted to C, compiled for x86-64 and run on top of a high-level emulation (HLE) of the Switch 2 OS, with NVN2 graphics translated to Vulkan.
 
-Linux comes first. Windows is planned once Linux is in good shape.
+Linux comes first; an experimental Windows cross-build (tested under Wine) is also supported.
 
 **This repository contains no game code or data.** You need your own dump of the game.
 
@@ -60,6 +60,36 @@ nix run . -- build   # step 3; step 2 comes prebuilt in the package and is copie
 nix run . -- run
 ```
 
+### On Windows
+
+The same three steps build a Windows pair, `afterglow_vk.dll` and `duskbloods_game.exe`, when `RX_TARGET=windows` is set. The build is a cross build and runs on the Linux host; only the game itself needs Windows.
+
+- LLVM-MinGW with UCRT and posix threads, e.g. `llvm-mingw-20261117-ucrt` (the release this port was built and run with), unpacked anywhere. The target is `x86_64-w64-mingw32`
+- A Windows sysroot: `include/` with the SDL2, FFmpeg, Opus and OpenSSL headers and `bin/` with their DLLs and import libraries
+- `python3` with `lz4`, and the same Vulkan/SPIR-V headers the Linux build uses (see With Nix)
+- Your own dump (see Requirements)
+
+```sh
+export RX_TARGET=windows
+export AFTERGLOW_MINGW=/path/to/llvm-mingw     # has bin/x86_64-w64-mingw32-clang and -clang++
+export RX_WIN_SYSROOT=/path/to/win-sysroot     # include/ and bin/ with the DLLs named below
+
+python3 scripts/lift.py          # step 1, unchanged
+python3 scripts/build_vk.py      # -> $WORK_DIR/afterglow_vk.dll
+python3 scripts/build.py         # -> $WORK_DIR/duskbloods_game.exe, icon from branding/afterglow.ico
+```
+
+`RX_MINGW_CC` and `RX_MINGW_CXX` override the compiler paths. Without `branding/afterglow.ico` the build logs `Windows icon skipped: ...` and still links the exe.
+
+Ship `afterglow_vk.dll` next to the exe with the eight DLLs the game links: `SDL2`, `avcodec-63`, `avutil-61`, `swscale-10`, `swresample-7`, `libcrypto-4-x64`, `libssl-4-x64`, `libopus-0` (the names the sysroot's `bin/` uses). `vulkan-1.dll` comes from the graphics driver, and no Visual C++ redistributable is needed.
+
+Running is the same as on Linux: with no arguments the exe looks for `image.bin`, `romfs\` and `user\` beside itself, and the overlay (`Insert` or `F1`) writes `afterglow_options.ini` beside it. A run started from the exe's icon logs to `afterglow_log.txt` beside the exe.
+
+```bat
+duskbloods_game.exe D:\dump\sa\image\image.bin --romfs D:\dump\romfs --user D:\saves
+duskbloods_game.exe --prepare-shaders
+```
+
 ## Running
 
 ```sh
@@ -93,7 +123,7 @@ Help is welcome and really appreciated, whether it's code, testing or bug report
 
 Most needed:
 
-- **Windows port.** Windows is planned but needs people to work on it.
+- **Windows testing.** The Windows cross-build runs under Wine; testing and bug reports on real Windows hardware are welcome.
 - **Testing on hardware we lack**: NVIDIA GPUs on Linux, NVIDIA and AMD GPUs on Windows, and Intel CPUs and GPUs on both. Reports with your CPU, GPU, driver version and a log help a lot.
 
 Coding agents should read `AGENTS.md` first.

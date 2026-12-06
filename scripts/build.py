@@ -103,6 +103,9 @@ def find_static_libatomic(pkg_libs):
 def main():
     args = parse_args()
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'third_party', 'a64-kit', 'tools'))
+    import toolchain
+    win = toolchain.windows()
     import overload_check
     if not overload_check.check(args.host, args.work):
         print("Build stopped: fix the overload check above", file=sys.stderr)
@@ -113,7 +116,7 @@ def main():
     # soft CPU write watch (A64_WRITE_TRACK), default on; AFTERGLOW_WRITE_TRACK=0 builds without it in obj_<opt>
     wt_flags = ["-DA64_WRITE_TRACK"] if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else []
     opt_tag = args.chunk_opt + ("_wt" if wt_flags else "")
-    obj_subdir = f"obj_{opt_tag}"
+    obj_subdir = f"obj_win_{opt_tag}" if win else f"obj_{opt_tag}"
     obj_dir = os.path.join(build_dir, obj_subdir)
     if not args.dry_run:
         # Link legacy obj to obj_O1 when available to preserve seeded caches
@@ -123,7 +126,7 @@ def main():
             except OSError:
                 pass
         os.makedirs(obj_dir, exist_ok=True)
-    exe_path = os.path.join(args.work, "duskbloods_game")
+    exe_path = os.path.join(args.work, "duskbloods_game.exe" if win else "duskbloods_game")
 
     # Collect source files
     chunk_srcs = sorted([
@@ -145,28 +148,53 @@ def main():
     posix_dir = os.path.join(args.host, "posix")
     if os.path.isdir(posix_dir):
         for f in os.listdir(posix_dir):
-            if f.endswith(".c"):
-                host_srcs.append(os.path.join(posix_dir, f))
+            if not f.endswith(".c"):
+                continue
+            if win and f not in ("display_sdl.c", "linux_stubs.c"):
+                continue
+            host_srcs.append(os.path.join(posix_dir, f))
 
     pkg_cflags = []
     pkg_libs = []
     # openssl is the host's TLS stack for nn::ssl (host/nn_ssl.c), the same "ssl"+"crypto" the SDK's ssl
     # service would have provided on the console
-    pkgs = ["sdl2", "libavcodec", "libswscale", "libswresample", "libavutil", "opus", "openssl"]
-    try:
-        r = subprocess.run(["pkg-config", "--cflags"] + pkgs,
-                           capture_output=True, text=True, check=True)
-        pkg_cflags = r.stdout.split()
-        r = subprocess.run(["pkg-config", "--libs"] + pkgs,
-                           capture_output=True, text=True, check=True)
-        pkg_libs = r.stdout.split()
-    except Exception as e:
-        print(f"Warning: pkg-config failed: {e}", file=sys.stderr)
-    # hos_sdl.c dlopens SDL3 first (window icon, newer input); its -L only becomes an rpath, nothing links it
-    if shutil.which("pkg-config"):
-        r = subprocess.run(["pkg-config", "--libs-only-L", "sdl3"], capture_output=True, text=True)
-        if r.returncode == 0:
-            pkg_libs += r.stdout.split()
+    win_sysroot = os.environ.get("RX_WIN_SYSROOT", "")
+    if win and win_sysroot:
+        pkg_cflags = [
+            "-I" + os.path.join(win_sysroot, "include"),
+            "-I" + os.path.join(win_sysroot, "include", "SDL2"),
+            "-I" + os.path.join(win_sysroot, "include", "opus"),
+        ]
+        pkg_libs = [
+            "-L" + os.path.join(win_sysroot, "lib"),
+            "-lSDL2", "-lavcodec", "-lswscale", "-lswresample", "-lavutil", "-lopus", "-lssl", "-lcrypto",
+        ]
+    else:
+        pkgs = ["sdl2", "libavcodec", "libswscale", "libswresample", "libavutil", "opus", "openssl"]
+        try:
+            r = subprocess.run(["pkg-config", "--cflags"] + pkgs,
+                               capture_output=True, text=True, check=True)
+            pkg_cflags = r.stdout.split()
+            r = subprocess.run(["pkg-config", "--libs"] + pkgs,
+                               capture_output=True, text=True, check=True)
+            pkg_libs = r.stdout.split()
+        except Exception as e:
+            print(f"Warning: pkg-config failed: {e}", file=sys.stderr)
+        # hos_sdl.c dlopens SDL3 first (window icon, newer input); its -L only becomes an rpath, nothing links it
+        if not win and shutil.which("pkg-config"):
+            r = subprocess.run(["pkg-config", "--libs-only-L", "sdl3"], capture_output=True, text=True)
+            if r.returncode == 0:
+                pkg_libs += r.stdout.split()
+
+    win_cc = os.environ.get("RX_MINGW_CC") or (
+        toolchain.find("clang") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang") or "clang")
+    )
+    win_target = toolchain.native_target() if toolchain.mingw() else ["--target=x86_64-w64-mingw32", "-fms-extensions"]
+    cc_bin = [win_cc] + win_target if win else ["clang"]
+    win_cxx = os.environ.get("RX_MINGW_CXX") or (
+        toolchain.find("clang++") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang++") or "clang++")
+    )
+    cxx_bin = [win_cxx] + win_target if win else ["clang++"]   # (rc's ooz decoder is C++: it needs the Windows target too)
 
     all_jobs = []
     # 1. Chunks
@@ -184,7 +212,7 @@ def main():
     for s in chunk_srcs:
         base = os.path.splitext(os.path.basename(s))[0]
         o = os.path.join(obj_dir, base + ".o")
-        cmd = ["clang"] + chunk_cflags + [
+        cmd = cc_bin + chunk_cflags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
         ]
@@ -195,7 +223,7 @@ def main():
         base = os.path.splitext(os.path.basename(s))[0]
         o = os.path.join(obj_dir, base + ".o")
         cmd = [
-            "clang", "-O1", "-g0",
+            *cc_bin, "-O1", "-g0",
             "-I" + gen_dir,
         ] + wt_flags + [
             "-MD", "-MF", o + ".d",
@@ -209,13 +237,13 @@ def main():
         if "posix" in s:
             base = "posix_" + base
         o = os.path.join(obj_dir, base + ".o")
-        cmd = [
-            "clang", "-O2", "-g0",
+        cmd = cc_bin + [
+            "-O2", "-g0",
             "-I" + gen_dir,
             "-I" + args.host,
-            "-I" + os.path.join(args.host, "posix"),
+            *([] if win else ["-I" + os.path.join(args.host, "posix")]),
             "-I" + os.path.join(os.path.dirname(args.host), "third_party", "stb"),
-            "-D_GNU_SOURCE",
+            *(["-D_WIN32_WINNT=0x0A00"] if win else ["-D_GNU_SOURCE"]),
         ] + wt_flags + pkg_cflags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
@@ -260,21 +288,33 @@ def main():
     with open(rsp_path, "w") as f:
         f.write("\n".join(f'"{o}"' for o in all_objs) + "\n")
 
-    rpaths = [f"-Wl,-rpath,{arg[2:]}" for arg in pkg_libs if arg.startswith("-L")]
-    # Link libatomic.a statically from the fixed toolchain
-    atomic_link = [find_static_libatomic(pkg_libs)]
+    if win:
+        res_path = write_win_icon(args.work, build_dir, toolchain)
+        link_cmd = cc_bin + [
+            "-fuse-ld=lld",
+            "@" + rsp_path,
+            *([res_path] if res_path else []),
+        ] + pkg_libs + [
+            "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic", "-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt",
+            "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
+            "-o", exe_path
+        ]
+    else:
+        rpaths = [f"-Wl,-rpath,{arg[2:]}" for arg in pkg_libs if arg.startswith("-L")]
+        # Link libatomic.a statically from the fixed toolchain
+        atomic_link = [find_static_libatomic(pkg_libs)]
 
-    link_cmd = [
-        "clang",
-        "-fuse-ld=lld",
-        "@" + rsp_path,
-        "-lSDL2", "-lpthread", "-ldl", "-lm",
-        # win32_posix.c and afterglow_vk.so find these through dlsym: unexported, pool imports failed on RADV and
-        # input read the window as never focused and every key as up
-        "-Wl,--export-dynamic-symbol=hos_posix_*",
-    ] + atomic_link + pkg_libs + rpaths + [
-        "-o", exe_path
-    ]
+        link_cmd = [
+            "clang",
+            "-fuse-ld=lld",
+            "@" + rsp_path,
+            "-lSDL2", "-lpthread", "-ldl", "-lm",
+            # win32_posix.c and afterglow_vk.so find these through dlsym: unexported, pool imports failed on RADV and
+            # input read the window as never focused and every key as up
+            "-Wl,--export-dynamic-symbol=hos_posix_*",
+        ] + atomic_link + pkg_libs + rpaths + [
+            "-o", exe_path
+        ]
     t_link = time.time()
     res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
@@ -299,7 +339,38 @@ def main():
 
     exe_size_mb = os.path.getsize(exe_path) / (1024 * 1024)
     print(f"Successfully linked {exe_path} ({exe_size_mb:.1f} MB) in {time.time() - t_link:.2f}s")
-    write_icon(os.path.dirname(exe_path))
+    if not win:
+        write_icon(os.path.dirname(exe_path))
+
+
+def write_win_icon(out_dir, build_dir, toolchain):
+    """Embed afterglow.ico into the Windows executable via .rc -> .res."""
+    ico = next((p for p in (os.path.join(build_dir, "afterglow.ico"), str(env.REPO / "branding" / "afterglow.ico"),
+                            os.path.join(out_dir, "afterglow.ico")) if os.path.exists(p)), None)
+    svg = str(env.REPO / "branding" / "afterglow-sigil.svg")
+    if not ico and os.path.exists(svg) and shutil.which("magick"):
+        ico = os.path.join(build_dir, "afterglow.ico")
+        subprocess.run(["magick", "-background", "none", svg, "-define", "icon:auto-resize=256,128,64,48,32,16", ico])
+        ico = ico if os.path.exists(ico) else None
+    if not ico:
+        print("Windows icon skipped: no branding/afterglow.ico, none in the work folder, and no magick to draw one")
+        return None
+    rc = os.path.join(build_dir, "afterglow.rc")
+    res = os.path.join(build_dir, "afterglow.res")
+    with open(rc, "w") as f:
+        f.write(f'1 ICON "{ico.replace(os.sep, "/")}"\n')
+    # llvm-mingw ships llvm-windres, which is llvm-rc under the windres name; -O coff is the object lld links as a resource
+    for name in ("llvm-windres", "windres", "x86_64-w64-mingw32-windres", "llvm-rc"):
+        tool = toolchain.find(name) if toolchain.mingw() else ""
+        tool = tool if tool and os.path.isfile(tool) else shutil.which(name)
+        if not tool:
+            continue
+        argv = [tool, "/fo", res, rc] if name == "llvm-rc" else [tool, "-O", "coff", "-o", res, rc]
+        subprocess.run(argv, check=True)
+        print(f"Windows icon: {ico} -> {os.path.basename(res)} ({os.path.getsize(res)} bytes) by {os.path.basename(tool)}")
+        return res
+    print("Windows icon skipped: no llvm-windres, windres or llvm-rc to compile the .rc")
+    return None
 
 def write_icon(out_dir):
     """afterglow.png beside the game: the window icon display_sdl.c loads (SDL 3.4+)."""

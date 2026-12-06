@@ -1059,7 +1059,7 @@ void menu_tick() {
     for (int i = 0; i < K_N; i++) {
         const bool down = mine && (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
         const bool queued = host && host->take_key_press && host->take_key_press(keys[i]);
-        press[i] = host && host->take_key_press ? mine && queued : down && !held[i];
+        press[i] = mine && (queued || (down && !held[i]));   // the key queue is never fed on Windows: count the polled edge too
         held[i] = down;
     }
     // (afterglow) the gamepads, by position: Home, or Select and Start together, as Insert; the D-pad as the arrows,

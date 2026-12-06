@@ -410,10 +410,8 @@ float hos_aspect_ratio = 0;   /* (the window's default shape: host/display.c) */
 __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
-int main(int argc, char **argv) {
-#else
-static int game_main(int argc, char **argv) {
 #endif
+static int game_main(int argc, char **argv) {
 #ifdef _WIN32
     load_afterglow_env();
 #endif
@@ -588,8 +586,12 @@ static int game_main(int argc, char **argv) {
 
     Ctx *c = hos_boot_main_thread(hos_main_stack_size);
     uint64_t sp = c->x[31];
+#ifdef _WIN32
+    /* profiler (host/posix/prof.c) is Linux-only */
+#else
     void hos_prof_start(void);
     hos_prof_start();   /* HOS_PROFILE=<seconds> */
+#endif
 #ifdef _WIN32
     timeBeginPeriod(1);   /* 1 ms timer resolution: the 60 Hz vsync and the game's frame pacing sleep in short steps */
     no_power_throttling();
@@ -700,11 +702,11 @@ void a64_unimplemented(Ctx *c, const char *sym, int *seen) {
     hos_fatal(c, "Unimplemented imported symbol called: %s", sym);
 }
 
-#ifndef _WIN32
-/* (linux) The window belongs on the process's main thread (SDL), so the game runs on a thread of its own, with the
+/* The window belongs on the process's main thread (SDL), so the game runs on a thread of its own, with the
    stack the guest main thread's lifted code needs (the main thread has the system's 8 MB): host/posix/display_sdl.c */
 static int game_argc;
 static char **game_argv;
+#ifndef _WIN32
 static void on_term_signal(int sig) {
     _exit(128 + sig);
 }
@@ -712,17 +714,22 @@ static void on_usr1_signal(int sig) {
     (void)sig;
     hos_threads_dump();
 }
+#endif
 static DWORD WINAPI game_thread(void *p) {
     (void)p;
     ExitProcess((UINT)game_main(game_argc, game_argv));
 }
 int main(int argc, char **argv) {
+#ifndef _WIN32
     /* no core dumps by default (they land on the root disk); HOS_KEEP_CORE=1 keeps the inherited limit */
     if (!getenv("HOS_KEEP_CORE")) setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
     signal(SIGTERM, on_term_signal);
     signal(SIGINT, on_term_signal);
     signal(SIGUSR1, on_usr1_signal);
     setenv("SDL_NO_SIGNAL_HANDLERS", "1", 1);
+#else
+    _putenv("SDL_NO_SIGNAL_HANDLERS=1");
+#endif
     int hos_display_init(void);
     void hos_display_loop(void);
     load_afterglow_env();
@@ -738,4 +745,3 @@ int main(int argc, char **argv) {
     WaitForSingleObject(t, INFINITE);
     return 0;
 }
-#endif

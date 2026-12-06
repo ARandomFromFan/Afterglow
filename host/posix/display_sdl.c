@@ -20,6 +20,9 @@
 #include <string.h>
 #include <windows.h>
 #include "../../gpu/vk/vk_api.h"
+#ifdef _WIN32
+#include <SDL2/SDL_syswm.h>
+#endif
 
 int rx_start(void *hwnd);
 void rx_resize(int width, int height);
@@ -109,9 +112,17 @@ static volatile int renderer;   /* the renderer presents into the window */
 static HANDLE renderer_up;   /* (set once rx_start has returned, ready or not: hos_renderer_wait) */
 static int fullscreen;
 
+#ifdef _WIN32
+static HWND sdl_win32_hwnd(void *w) {
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    return SDL_GetWindowWMInfo((SDL_Window *)w, &wm) ? wm.info.win.window : NULL;
+}
+#else
 static int create_surface(void *w, void *instance, void *surface) { return hos_sdl_vulkan_surface(w, instance, surface); }
 static void drawable_size(void *w, int *width, int *height) { hos_sdl_pixel_size(w, width, height); }
 static AgVkWindow vk_window = {AGVK_WINDOW_VERSION, create_surface, drawable_size, NULL};
+#endif
 
 static void mouse_capture(int on) {
     if (on == (int)mouse_captured) return;
@@ -130,7 +141,11 @@ static void set_fullscreen(int on) {
 
 static DWORD WINAPI renderer_main(void *p) {
     (void)p;
+#ifdef _WIN32
+    const int ok = rx_start(sdl_win32_hwnd(window));
+#else
     const int ok = rx_start(&vk_window);
+#endif
     if (!ok) hos_log("display: the renderer did not start: the window stays black");
     renderer = ok;
     if (ok) {   /* (a size change while it started) */
@@ -192,8 +207,10 @@ int hos_display_init(void) {
        Under gamescope (XDG_CURRENT_DESKTOP names it: Steam Deck game mode) SDL keeps its own order.) */
     const char* desktop = getenv("XDG_CURRENT_DESKTOP");
     const int gamescope = desktop && strstr(desktop, "gamescope");
+#ifndef _WIN32   /* (the Windows SDL has no wayland,x11 drivers: asking for them left the renderer without a window) */
     if (!getenv("SDL_VIDEODRIVER") && !getenv("SDL_VIDEO_DRIVER") && !gamescope)
         hos_sdl_hint(hos_sdl_load() == 3 ? "SDL_VIDEO_DRIVER" : "SDL_VIDEODRIVER", "wayland,x11");
+#endif
     if (!hos_sdl_init(HOS_SDL_VIDEO | HOS_SDL_EVENTS)) {
         hos_log("display: SDL_Init: %s: no window", hos_sdl_error());
         return 0;
@@ -258,7 +275,9 @@ void hos_display_loop(void) {
         SetEvent(renderer_up);
         for (;;) Sleep(1000);
     }
+#ifndef _WIN32
     vk_window.window = window;
+#endif
     hos_posix_window[0] = 1;
     {   /* the window's icon: afterglow.png beside the game (build.py puts it there), for X11 and the compositors that
            take one from the window; the others find it through the menu entry */

@@ -2,7 +2,9 @@
 #include "hos.h"
 #include <pthread.h>
 #include <stdio.h>
+#if defined(__linux__)
 #include <link.h>
+#endif
 
 void hos_backtrace(void);
 
@@ -60,6 +62,7 @@ void hos_null_child_report(Ctx *c, uint64_t node, uint64_t idx) {
     fflush(stderr);
 }
 /* step36/38: f_81adbfa0 entered with a NULL or wild param (first 3 hits) */
+#if defined(__linux__)
 static int diag_main_phdr(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     if (info->dlpi_name && info->dlpi_name[0]) return 0;
@@ -75,6 +78,7 @@ static int diag_main_phdr(struct dl_phdr_info *info, size_t size, void *data) {
     }
     return 1;
 }
+#endif
 void hos_null_param_report(Ctx *c) {
     static int hits;
     if (hits >= 3) return;
@@ -83,6 +87,7 @@ void hos_null_param_report(Ctx *c) {
     if (pthread_getname_np(pthread_self(), tname, sizeof tname) != 0) tname[0] = 0;
     const uint64_t x0 = c->x[0], x1 = c->x[1], sp = c->x[31], fp0 = c->x[29];
     uint64_t bin[2] = {0, 0}, stk[2] = {0, 0};
+#if defined(__linux__)
     dl_iterate_phdr(diag_main_phdr, bin);
     pthread_attr_t at;
     if (pthread_getattr_np(pthread_self(), &at) == 0) {
@@ -90,6 +95,7 @@ void hos_null_param_report(Ctx *c) {
         if (pthread_attr_getstack(&at, &sa, &ss) == 0) { stk[0] = (uint64_t)(uintptr_t)sa; stk[1] = stk[0] + ss; }
         pthread_attr_destroy(&at);
     }
+#endif
     const int in_bin = (x1 >= bin[0] && x1 < bin[1]);
     const int in_stk = (stk[1] > stk[0] && x1 >= stk[0] && x1 < stk[1]);
     fprintf(stderr, "seq: bad param lr %#llx x0 %#llx x1 %#llx sp %#llx fp %#llx thread %s\n",

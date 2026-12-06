@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -133,10 +134,15 @@ def needs_build(src, obj, force=False):
 
 def main():
     args = parse_args()
+    sys.path.insert(0, os.path.join(args.repo, "third_party", "a64-kit", "tools"))
+    import toolchain
+    win = toolchain.windows()
     vk_dir = os.path.join(args.repo, "gpu", "vk")
-    obj_dir = os.path.join(args.work, "vk_build", "obj")
+    obj_dir = os.path.join(args.work, "vk_build", "obj_win" if win else "obj")
     os.makedirs(obj_dir, exist_ok=True)
     out_so = os.path.join(args.work, "afterglow_vk.so")
+    if win:
+        out_so = os.path.join(args.work, "afterglow_vk.dll")
 
     vk_headers, spirv_headers, vma, vk_loader = get_nix_paths()
 
@@ -152,17 +158,27 @@ def main():
         "-I" + os.path.join(vk_headers, "include"),
         "-I" + os.path.join(vma, "include"),
         "-I" + vk_dir,
-        "-I" + os.path.join(args.repo, "host", "posix"),
+        *([] if win else ["-I" + os.path.join(args.repo, "host", "posix")]),
         "-I" + os.path.join(args.repo, "third_party", "stb"),
     ]
 
-    cxx_flags = [
+    win_cxx = os.environ.get("RX_MINGW_CXX") or (
+        toolchain.find("clang++") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang++") or "clang++")
+    )
+    win_target = toolchain.native_target() if toolchain.mingw() else ["--target=x86_64-w64-mingw32", "-fms-extensions"]
+    cxx_flags = (
+        [win_cxx, "-std=c++20", "-O2", "-g0"] + win_target + [
+            "-ffile-prefix-map=" + os.path.abspath(args.repo) + "=src",
+            "-D_WIN32_WINNT=0x0A00", "-DVK_USE_PLATFORM_WIN32_KHR",
+            "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING", "-DAGVK_INCLUDES=2", "-DNDEBUG", "-Wno-everything"
+        ] + includes
+    ) if win else ([
         "clang++", "-std=c++20", "-O2", "-g0", "-fPIC",
         "-ffile-prefix-map=" + os.path.abspath(args.repo) + "=src",
         "-D_GNU_SOURCE", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING",
         "-DAGVK_INCLUDES=2",
         "-DNDEBUG", "-Wno-everything"
-    ] + includes
+    ] + includes)
     stamp, stamp_files, stamp_bytes = translator_stamp(args.repo, stamp_flags(cxx_flags, args.repo))
     if args.stamp:
         print(f"shader stamp 0x{int(args.stamp, 0):016x} (given; the translator's {stamp_files} sources and its flags "
@@ -191,7 +207,7 @@ def main():
         if os.path.exists(p):
             cpp_srcs.append(p)
 
-    c_srcs = [
+    c_srcs = [] if win else [
         os.path.join(args.repo, "host", "posix", "win32_posix.c"),
         os.path.join(args.repo, "host", "posix", "gdi_posix.c"),
     ]
@@ -240,7 +256,15 @@ def main():
         f.write("\n".join(f'"{o}"' for o in all_objs) + "\n")
 
     loader_lib = os.path.join(vk_loader, "lib")
-    link_cmd = [
+    link_cmd = (
+        [win_cxx, "-shared"] + win_target + [
+            "-fuse-ld=lld", "-Wl,--gc-sections",
+            "-static-libstdc++", "-static-libgcc",
+            "@" + rsp,
+            "-lkernel32", "-luser32", "-lgdi32",
+            "-o", out_so
+        ]
+    ) if win else [
         "clang++", "-fuse-ld=lld", "-shared",
         "-Wl,-Bsymbolic", "-Wl,--gc-sections",
         "-static-libstdc++", "-static-libgcc",
