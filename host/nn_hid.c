@@ -490,6 +490,54 @@ void hos_bind(int set, int button, int slot, int code) {
     }
 }
 
+
+/* (M2) Left-stick menu direction bits in the unused high nibble of pad_raw_now (HOS_PAD_N=17). */
+#define PAD_LS_UP    (1u << 24)
+#define PAD_LS_DOWN  (1u << 25)
+#define PAD_LS_LEFT  (1u << 26)
+#define PAD_LS_RIGHT (1u << 27)
+
+static uint32_t stick_menu_bits(const int32_t s[4]) {
+    uint32_t m = 0;
+    if (s[1] > 16000) m |= PAD_LS_UP;
+    if (s[1] < -16000) m |= PAD_LS_DOWN;
+    if (s[0] < -16000) m |= PAD_LS_LEFT;
+    if (s[0] > 16000) m |= PAD_LS_RIGHT;
+    return m;
+}
+
+/* Suppress BACK+START from reaching the guest when held together (50 ms skew window + release lock). */
+static void chord_filter(uint64_t *raw_io, int64_t now, int64_t *solo_since, int *suppressed) {
+    const uint64_t chord = 1ULL << HOS_PAD_BACK | 1ULL << HOS_PAD_START;
+    const uint64_t c = *raw_io & chord;
+    if (c == chord) {
+        *suppressed = 1;
+        *solo_since = 0;
+        *raw_io &= ~chord;
+    } else if (c == 0) {
+        *suppressed = 0;
+        *solo_since = 0;
+    } else if (*suppressed) {
+        *raw_io &= ~chord;
+    } else {
+        if (!*solo_since) *solo_since = now;
+        if (now - *solo_since < 50000000LL) *raw_io &= ~chord;
+    }
+}
+
+static uint32_t script_to_pad_raw(uint64_t sb, const int32_t ss[4]) {
+    static const struct { int sw, pad; } map[] = {
+        {B_A, HOS_PAD_SOUTH}, {B_B, HOS_PAD_EAST}, {B_X, HOS_PAD_NORTH}, {B_Y, HOS_PAD_WEST},
+        {B_L, HOS_PAD_LSHOULDER}, {B_R, HOS_PAD_RSHOULDER}, {B_ZL, HOS_PAD_LTRIGGER}, {B_ZR, HOS_PAD_RTRIGGER},
+        {B_PLUS, HOS_PAD_START}, {B_MINUS, HOS_PAD_BACK},
+        {B_LEFT, HOS_PAD_LEFT}, {B_UP, HOS_PAD_UP}, {B_RIGHT, HOS_PAD_RIGHT}, {B_DOWN, HOS_PAD_DOWN},
+    };
+    uint32_t r = stick_menu_bits(ss);
+    for (unsigned i = 0; i < sizeof map / sizeof *map; i++)
+        if ((sb >> map[i].sw) & 1ULL) r |= 1u << map[i].pad;
+    return r;
+}
+
 static volatile LONG pad_raw_now;   /* the gamepads' inputs at the last read, 1 << HOS_PAD_* */
 uint32_t hos_pad_raw(void) { return (uint32_t)pad_raw_now; }
 
@@ -561,11 +609,10 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
         if (rx_option(17, 0)) v[3] = -v[3];
         stick_max(s, v);
     }
-    InterlockedExchange(&pad_raw_now, (LONG)raw);
-    /* Back and Start together open the Insert menu (gpu/vk/vk_menu.cpp, for pads whose Home button the system
-       keeps): they reach the game only one at a time */
-    const uint64_t chord = 1ULL << HOS_PAD_BACK | 1ULL << HOS_PAD_START;
-    if ((raw & chord) == chord) raw &= ~chord;
+    InterlockedExchange(&pad_raw_now, (LONG)((uint32_t)raw | stick_menu_bits(s)));
+    static int64_t pad_solo_since;
+    static int pad_chord_sup;
+    chord_filter(&raw, now, &pad_solo_since, &pad_chord_sup);
     binds_load();
     uint64_t b = 0;
     for (int i = 0; i < HOS_SW_N; i++)
@@ -611,7 +658,20 @@ static int bound_down(int i, int mouse) {
 static void read_input(uint64_t *buttons, int32_t stick[4]) {
     *buttons = 0;
     memset(stick, 0, 4 * sizeof *stick);
-    scripted_input(buttons, stick);
+    uint64_t sb = 0;
+    int32_t ss[4] = {0};
+    scripted_input(&sb, ss);
+    const uint32_t s_raw = script_to_pad_raw(sb, ss);
+    static int64_t scr_solo_since;
+    static int scr_chord_sup;
+    uint64_t s_filt = s_raw;
+    chord_filter(&s_filt, hos_now_ns(), &scr_solo_since, &scr_chord_sup);
+    if (!(s_filt & (1ULL << HOS_PAD_BACK))) sb &= ~(1ULL << B_MINUS);
+    if (!(s_filt & (1ULL << HOS_PAD_START))) sb &= ~(1ULL << B_PLUS);
+    static int scr_after_menu;
+    if (rx_option(1, 0)) scr_after_menu = 1;
+    else if (scr_after_menu && !s_raw) scr_after_menu = 0;
+    if (!scr_after_menu) { *buttons |= sb; stick_max(stick, ss); }
     /* A scripted run (a test) takes no input from the player's devices until 5 s after its last press (a variable
        left set in a shell no longer leaves the game without controls), and otherwise the pads count only
        while the game's window is in front, like the keyboard: XInput is global, so a test run in the background
@@ -635,6 +695,7 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
         static int looked;
         if (!looked) looked = 1, env = getenv("HOS_INPUT_BACKGROUND");
         if (pads_in_background(env, rx_option(4, 0))) pads_read(buttons, stick);
+        else InterlockedExchange(&pad_raw_now, (LONG)s_raw);
         return;
     }
     {   /* (afterglow) while the Insert menu is open the pads are its own, as the keyboard is (key()), and after it
@@ -642,6 +703,7 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
         uint64_t pb = 0;
         int32_t ps[4] = {0};
         pads_read(&pb, ps);
+        if (s_raw) InterlockedOr(&pad_raw_now, (LONG)s_raw);
         static int after_menu;
         if (rx_option(1, 0)) after_menu = 1;
         else if (after_menu && !pad_raw_now) after_menu = 0;

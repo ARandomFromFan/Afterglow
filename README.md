@@ -102,7 +102,7 @@ Set `HOS_AUDIO=0` to run without sound, and `HOS_VSYNC_HZ` (30-240, default 60) 
 Online play needs `HOS_FORCE_ONLINE=1`, a server on `127.0.0.1:18443` and its CA at `pki/ca.der` in the working directory (or `HOS_NPLN_CA=/path/to/ca.der`). All connections stay on loopback, and port 443 maps to 18443. Without a server the title screen reports a network error.
 
 The overlay (`Insert` or `F1`) sets display, graphics and control options (presets, frame generation, upscaling, mouse camera and more) in `afterglow_options.ini`. Environment variables override some of them:
-- `HOS_RENDER_SCALE=0|1|2`: internal render resolution (0 = 100% 1920x1080 default, 1 = 80% 1536x864, 2 = 67% 1280x720).
+- `HOS_RENDER_PCT=1..400`: internal render resolution as a percentage of the game's own size (100 default). `HOS_RENDER_SCALE=0|1|2` still works (0 = 100%, 1 = 80%, 2 = 67%).
 - `HOS_WINDOW_MODE=0|1|2`: window mode (0 = windowed default, 1 = borderless fullscreen, 2 = exclusive fullscreen; `HOS_FULLSCREEN=1` maps to borderless).
 - `HOS_WINDOW_SIZE=0|1|2|3`: windowed mode resolution (0 = 1280x720 default, 1 = 1920x1080, 2 = 2560x1440, 3 = 3840x2160; applies on restart).
 - `RX_VK_PRESENT_MODE=0|1|2`: presentation mode (0 = Auto/mailbox default, 1 = VSync/FIFO, 2 = Uncapped/immediate; `RX_VK_FIFO` and `RX_VK_IMMEDIATE` override).
@@ -112,6 +112,9 @@ The overlay (`Insert` or `F1`) sets display, graphics and control options (prese
 - `HOS_FPS_LIMIT_OPT=1`: shows the FPS limit row in the overlay (Off, 30, 60, 90, 120, 144, 165, 240); the limit paces vsync and applies at once.
 - `HOS_DISPLAY_MODES=1`: lists the display's own modes and shows the Resolution row; the pick is kept as `display_mode=WxH` in `afterglow_options.ini` and applies on restart.
 - `HOS_REVERB_OPT=1`: shows the Reverb row in the overlay; off leaves the audio dry.
+- `HOS_LIVE_HANDHELD=1`: the Handheld profile row applies while the game runs, instead of on restart (off by default).
+
+The Ultrawide row (`ultrawide=` in `afterglow_options.ini`) has two modes for now: 0 off, 2 the monitor's shape with a centred 16:9 HUD and menus. A stored 1 is read as 2. It applies on restart.
 
 `HOS_GPARAM_FX=1` enables the effect overrides: the knob only turns the feature on, and the four `afterglow_options.ini` keys decide what is forced, each `1` by default for the game's own value and `0` to turn that effect off (`fx_vignette`, `fx_ca`, `fx_dof`, `fx_motion_blur`). With every key at `1` nothing is forced and no cache is written. At startup the host decodes the drawparam gparams, forces the keyed fields to 0 and serves the re-wrapped files from `<user>/gparam_fx`, so the game data itself is never modified. The cache is rebuilt only when a key or a source file changes. (Off by default.)
 

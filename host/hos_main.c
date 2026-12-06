@@ -564,6 +564,7 @@ static int game_main(int argc, char **argv) {
                     fclose(o);
                 }
             }
+            if (getenv("HOS_ULTRAWIDE")) on = atoi(getenv("HOS_ULTRAWIDE")) != 0;
             const int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
             if (on && sh > 0) want = (float)sw / (float)sh;
         }

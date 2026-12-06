@@ -1739,6 +1739,20 @@ NV(nvnCommandBufferSetViewports) {
     memcpy(r->v, P(3), 16 * (size_t)n);
     static int logged = 0;
     if (logged++ < 5 && n > 0) hos_log("nvn: SetViewports first=%d n=%d v0=[%g, %g, %g, %g]", first, n, r->v[0][0], r->v[0][1], r->v[0][2], r->v[0][3]);
+    {   /* (E23b-6) HOS_PRESENT_TRACE=1: the viewport the composition is drawn with, when it changes and is at
+           least window sized: the size the render_pct knob pushes shows up here (the composition pass draws the
+           frame with it, into the window texture, whose size does not follow). 40 lines at most. */
+        static int trace = -1;
+        static int left = 40;
+        static double lw = -1, lh = -1;
+        if (trace < 0) trace = getenv("HOS_PRESENT_TRACE") != NULL;
+        if (trace && left > 0 && n > 0 && r->v[0][2] >= 1920 && r->v[0][3] >= 1080 &&
+            (r->v[0][2] != lw || r->v[0][3] != lh)) {
+            left--;
+            lw = r->v[0][2], lh = r->v[0][3];
+            hos_log("nvn: viewport %gx%g (window sized or larger)", lw, lh);
+        }
+    }
 }
 NV(nvnCommandBufferSetViewport) {
     nvn_p_viewports *r = REC(CB(P(0)), NOP_VIEWPORTS, nvn_p_viewports);
@@ -2394,6 +2408,24 @@ NV(nvnQueuePresentTexture) {
                 idx, P(0), P(1), i, (long long)o->presents,
                 pt ? (unsigned long long)pt->gpu : 0ull,
                 pt ? pt->d.width : 0, pt ? pt->d.height : 0, pt ? pt->d.format : 0);
+    }
+    {   /* (E23b-6) HOS_PRESENT_TRACE=1: the geometry the present path is given, on change: the image it copies
+           from (the window texture the game built, its size fixed at window init) and the crop the game asks to
+           show of it. With render_pct > 100 the crop is larger than the image, and the present can only show the
+           part the image holds: this line is where that is decided. */
+        static int trace = -1;
+        static int left = 64;
+        static uint32_t lw, lh;
+        static int lc[4] = {-1, -1, -1, -1};
+        const uint32_t pw = pt ? pt->d.width : 0, ph = pt ? pt->d.height : 0;
+        if (trace < 0) trace = getenv("HOS_PRESENT_TRACE") != NULL;
+        if (trace && left > 0 && (pw != lw || ph != lh || memcmp(lc, o->crop, sizeof lc))) {
+            left--;
+            lw = pw, lh = ph;
+            memcpy(lc, o->crop, sizeof lc);
+            hos_log("nvn: present image %ux%u, crop %d,%d %dx%d", pw, ph, o->crop[0], o->crop[1], o->crop[2],
+                    o->crop[3]);
+        }
     }
     {
         const int away = hos_vcore_away();

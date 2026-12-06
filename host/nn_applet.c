@@ -87,7 +87,16 @@ HLE(_ZN2nn2oe18GetDesiredLanguageEv) {
 /* HOS_HANDHELD=1: handheld (the 1080p screen: 1080p output and the game's handheld resolutions) instead of docked
    (MKW docked composes 3840 x 2160) */
 static inline int ini_option(const char *key, int otherwise) { return hos_ini_option(key, otherwise); }
+/* (M4b) HOS_LIVE_HANDHELD=1: the Handheld profile row applies while the game runs, without a restart. Off (the default),
+   the profile is read once at the start, as before. */
+static int handheld_live(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("HOS_LIVE_HANDHELD") ? atoi(getenv("HOS_LIVE_HANDHELD")) != 0 : 0;
+    return v;
+}
 static int handheld(void) {
+    if (handheld_live())   /* (the row writes the ini, and handheld_poll below re-reads it) */
+        return getenv("HOS_HANDHELD") ? atoi(getenv("HOS_HANDHELD")) != 0 : ini_option("handheld_profile", 0) != 0;
     static int v = -1;
     if (v < 0) v = getenv("HOS_HANDHELD") ? atoi(getenv("HOS_HANDHELD")) != 0 : ini_option("handheld_profile", 0) != 0;
     return v;
@@ -115,13 +124,92 @@ HLE(_ZN2nn2oe24SetExpectedVolumeBalanceEff) {}
 HLE(_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE) {}
 HLE(_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE) {}
 HLE(_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi) {}
-HLE(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb) {}
+static volatile int oe_notif_opmode_enabled;
+HLE(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb) { oe_notif_opmode_enabled = ARG(0) != 0; }
 HLE(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb) {}
 HLE(_ZN2nn2oe28SetResumeNotificationEnabledEb) {}
 HLE(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb) {}
-/* No system notifications ever arrive: TryPop says none, Pop waits forever (as it would on a quiet console). */
-HLE(_ZN2nn2oe25TryPopNotificationMessageEPj) { RET(0); }
-HLE(_ZN2nn2oe22PopNotificationMessageEv) { for (;;) hos_sleep_ns(1000000000LL); }
+/* (E23) System notifications: a small ring the host posts into and the game's pump drains; it only ever asks for the
+   graphics-scale change (id 300), which render_pct posts when the percentage changes (host/hos_render_pct.c). */
+#define OE_NOTIF_RING 8
+static int oe_notif[OE_NOTIF_RING];
+static volatile int oe_notif_head, oe_notif_tail;
+static volatile int oe_notif_scale_enabled;
+void hos_render_pct_poll(void);
+int hos_render_pct_enum(int rs);
+extern volatile int hos_oe_scale_enum;
+/* (M4b) The applet object the game's pump (f_816c1be0) is handed: the entry hook below records it, and the Handheld
+   profile row's poll writes the mode the game sizes its picture by into it. 0 until the pump has run once. */
+static volatile uint64_t oe_applet_obj;
+/* (M4b) A handheld change is waiting for the game to read the graphics scale: the next GetCurrentGraphicsScale returns
+   the other enum (see hos_render_pct_enum), which is what makes the game recompute its render size. */
+volatile int hos_oe_scale_flip;
+void hos_oe_post_notification(int id);   /* (the ring below) */
+/* (M4b) HOS_LIVE_HANDHELD=1: read the row's value every 250 ms, as hos_render_pct_poll does for the percentage, and on a
+   change hand the game's size apply what it needs in the order it reads it (code_012.c:51779-51958); id 30 is not posted. */
+static void handheld_poll(void) {
+    static uint64_t last_ms;
+    static int seen = -1;
+    if (!handheld_live()) return;
+    const uint64_t now = GetTickCount64();
+    if (now - last_ms < 250) return;
+    last_ms = now;
+    const int v = handheld();
+    if (seen < 0) { seen = v; return; }   /* (the first read is the profile the game started with) */
+    if (v == seen) return;
+    const uint64_t obj = oe_applet_obj;
+    if (!obj) return;                     /* (the pump has not run yet: nothing to tell the game; try again next poll) */
+    seen = v;
+    const int mode = v ? 0 : 1;           /* (0 handheld, 1 docked, as GetOperationMode) */
+    hos_log("oe: handheld profile %d (live): mode %d to the guest, asking it to size its picture again", v, mode);
+    G32(obj + 4) = (uint32_t)mode;
+    G32(obj + 8) = (uint32_t)mode;
+    hos_log("oe: applet %llx mode now %u/%u (scale %u, size table %u %u)", (unsigned long long)obj, G32(obj + 4),
+            G32(obj + 8), G32(obj + 12), G32(obj + 32), G32(obj + 36));
+    hos_oe_scale_flip = 1;
+    hos_oe_post_notification(300);
+}
+/* (M4b) The pump's entry, for the object above: the game calls f_816c1be0(obj) with the applet object in x0, and the
+   poll needs it to write the mode. Nothing else here; the pump runs as usual. */
+ENTRY_HOOK(0x816c1be0) {
+    const uint64_t obj = c->x[0];
+    if (obj != oe_applet_obj) {
+        hos_log("oe: applet object %llx (was %llx): mode %u/%u scale %u, size table %u %u %u %u", (unsigned long long)obj,
+                (unsigned long long)oe_applet_obj, obj ? G32(obj + 4) : 0u, obj ? G32(obj + 8) : 0u,
+                obj ? G32(obj + 12) : 0u, obj ? G32(obj + 32) : 0u, obj ? G32(obj + 36) : 0u, obj ? G32(obj + 40) : 0u,
+                obj ? G32(obj + 44) : 0u);
+        oe_applet_obj = obj;
+    }
+    return 0;
+}
+void hos_oe_post_notification(int id) {
+    if (id == 300 && !oe_notif_scale_enabled) return;      /* (the game has not asked for it) */
+    if (id == 30 && !oe_notif_opmode_enabled) return;      /* (the same, for the operation mode) */
+    const int head = oe_notif_head;
+    if (head - oe_notif_tail >= OE_NOTIF_RING) return;      /* full: drop; the pump re-reads the scale anyway */
+    oe_notif[head & (OE_NOTIF_RING - 1)] = id;
+    __atomic_store_n(&oe_notif_head, head + 1, __ATOMIC_RELEASE);
+}
+HLE(_ZN2nn2oe25TryPopNotificationMessageEPj) {
+    hos_render_pct_poll();                                 /* (E23) re-reads the ini every 250 ms, queues id 300 */
+    handheld_poll();                                       /* (M4b) the same for the Handheld profile row */
+    const int tail = oe_notif_tail;
+    if (tail == __atomic_load_n(&oe_notif_head, __ATOMIC_ACQUIRE)) HLE_RETURN(0);
+    G32(ARG(0)) = (uint32_t)oe_notif[tail & (OE_NOTIF_RING - 1)];
+    __atomic_store_n(&oe_notif_tail, tail + 1, __ATOMIC_RELEASE);
+    RET(1);
+}
+HLE(_ZN2nn2oe22PopNotificationMessageEv) {
+    for (;;) {
+        const int tail = oe_notif_tail;
+        if (tail != __atomic_load_n(&oe_notif_head, __ATOMIC_ACQUIRE)) {
+            const int id = oe_notif[tail & (OE_NOTIF_RING - 1)];
+            __atomic_store_n(&oe_notif_tail, tail + 1, __ATOMIC_RELEASE);
+            HLE_RETURN(id);
+        }
+        hos_sleep_ns(1000000LL);
+    }
+}
 
 /* ---- nn::account: one user ------------------------------------------------------------------------------------ */
 static const uint64_t user_uid[2] = {0x0000000000000001ULL, 0x5a3c9e1f0b7d2468ULL};
@@ -430,9 +518,12 @@ HLE(_ZN2nn2oe23GetCurrentGraphicsScaleEv) {
     const char *e = getenv("HOS_RENDER_SCALE");
     int rs = e ? atoi(e) : hos_ini_option("render_scale", 0);
     if (rs < 0 || rs > 2) rs = 0;
+    rs = hos_render_pct_enum(rs);              /* (E23) flips 0<->1 while a render_pct change is pending */
+    hos_oe_scale_enum = rs;                    /* (E23b) the factor the guest actually gets, so the hook divides
+                                                  out the same one it applied (e23a recorded the pre-flip value) */
     c->x[0] = (uint64_t)rs;
 }
-HLE(_ZN2nn2oe42SetGraphicsScaleChangedNotificationEnabledEb) {}
+HLE(_ZN2nn2oe42SetGraphicsScaleChangedNotificationEnabledEb) { oe_notif_scale_enabled = ARG(0) != 0; }
 HLE(_ZN2nn2oe31EnterExitRequestHandlingSectionEv) {}
 HLE(_ZN2nn2oe31LeaveExitRequestHandlingSectionEv) {}
 HLE(_ZN2nn2oe15EnableRecordingEv) {}
