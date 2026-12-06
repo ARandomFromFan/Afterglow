@@ -52,6 +52,10 @@ python3 scripts/build.py
 
 "Successfully linked" at the end of step 3 means it worked. A failed link prints `*** LINK FAILED ***` and leaves no binary.
 
+Optional build knobs in `scripts/build.py` (both off by default):
+- `AFTERGLOW_JOBS_MEMCAP=1`: caps `-j` using `MemAvailable` (~1.8 GB per job) so parallel compiles do not exhaust RAM.
+- `AFTERGLOW_OBJCACHE=<dir>`: caches compiled objects by content SHA-1 across work directories.
+
 ### With Nix
 
 `nix build` builds the renderer and packages it with the lifter and scripts. `nix develop` gives a shell with the whole toolchain for the steps above. The packaged `afterglow` command works on your own dump, so no game code enters the Nix store:
@@ -125,15 +129,18 @@ The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS`
 - `HOS_LIVE_HANDHELD=1`: the Handheld profile row applies while the game runs, instead of on restart (off by default).
 - `HOS_HANDHELD_OPT=1`: shows the Handheld profile row, which is hidden by default: this game renders the same size docked and handheld, so the row changes nothing you see.
 - `HOS_FIX_A62=5`: guards the two NULL dereferences behind the chapel cutscene crash by taking the game's own empty-device and skip paths; off by default, hits logged as `[A62FIX5 hit #n]`.
+- `HOS_FIX_C1=1`: returns empty-payload defaults (`0`/`1`) when a refcounted wrapper sees a NULL payload (off by default).
+- `HOS_FIX_C8=1`: skips calls on two worker paths when a child pointer is NULL (off by default).
 - `RX_VK_LIVE_ROBUST=1`: the Robust buffers row then applies without a restart, on a device with `VK_EXT_pipeline_robustness` and robust buffer access 2; off, it applies on restart (a device without them keeps the restart either way).
 
 The Ultrawide row (`ultrawide=` in `afterglow_options.ini`) has two modes for now: 0 off, 2 the monitor's shape with a centred 16:9 HUD and menus. A stored 1 is read as 2. It applies on restart.
+Environment overrides: `HOS_ULTRAWIDE=0|2` overrides `ultrawide=` (`1` counts as `2`), while `HOS_PICTURE_W=<w>`, `HOS_RENDER_SIZE_W=<w>`, and `HOS_UI_CANVAS_W=<w>` override the 1080p-based target width, renderer band width (wins over `HOS_UW_KEEP_RSW`), and UI layout canvas width (`64..8192`, off unless set).
 
 `HOS_TEXPOOL_EXTRA_MB=<n>`, off unless set, grows the texture pool by n MiB so the texture allocations a wide render size
 runs out of stop being refused (they show as white textures): 400 is the tested value, at about 1 GB more VRAM
 and about 2% off the frame rate (44.4 against 43.6 fps, three paired 200 s corridor runs).
 `HOS_GFPOOL_EXTRA_MB=<n>` grows the Gameface pool the same way: 8 is the tested value (one 200 s run, 3440x1440 mode 1).
-Both knobs grow into the same 592 MiB tail behind the last pool, and are refused together when their sum is over it.
+Both knobs grow into the same 592 MiB tail behind the last pool, and are refused together when their sum is over it; when the 2 GiB texture pool nears exhaustion (< 32 MiB spare or overrun), the log warns and points to `HOS_TEXPOOL_EXTRA_MB=400`.
 
 `HOS_MOVIE_PILLARBOX=1` pillarboxes the game's pre-rendered movies on a screen wider than 16:9: a movie frame goes in a centred 16:9 rectangle, the scene keeps the whole width. The renderer knows a movie by the game's steady reads of a `romfs:/movie/` file (a read within the last 750 ms, cleared when the file closes), so no decoder is needed. Off by default.
 
@@ -142,6 +149,8 @@ Both knobs grow into the same 592 MiB tail behind the last pool, and are refused
 `RX_VK_UI_EDGE_FILL=1` gives the UI composite quad the whole target and stretches its u, so the two strips beside the middle 16:9 repeat the layer's edge column through a clamped sampler: a menu's dim then covers the full width, while the corridor and the film keep their edges (measured within 0.5 of 255). Off unless set.
 
 `HOS_GPARAM_FX=1` enables the effect overrides: the knob only turns the feature on, and the four `afterglow_options.ini` keys decide what is forced, each `1` by default for the game's own value and `0` to turn that effect off (`fx_vignette`, `fx_ca`, `fx_dof`, `fx_motion_blur`). With every key at `1` nothing is forced and no cache is written. At startup the host decodes the drawparam gparams, forces the keyed fields to 0 and serves the re-wrapped files from `<user>/gparam_fx`, so the game data itself is never modified. The cache is rebuilt only when a key or a source file changes. With the knob set, the overlay's Graphics page (`F1`) carries a row for each of the four keys, and the pick is read at the next boot, when the cache is built.
+
+`HOS_FS_OVERLAY=<dir>` overrides read-only `romfs` opens with matching relative files found under `<dir>` (off by default).
 
 `RX_VK_SSBO_PAIR_BARE=0` turns off the fix for one-frame flashes of the scene over the HUD (on by default): storage buffer pointers packed 8 bytes apart are bound up to the end of their pool instead of reading the next word as a size.
 
