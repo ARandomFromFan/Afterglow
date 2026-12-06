@@ -268,7 +268,10 @@ def main():
     build_dir = os.path.join(args.work, "sa", "build")
     # soft CPU write watch (A64_WRITE_TRACK), default on; AFTERGLOW_WRITE_TRACK=0 builds without it in obj_<opt>
     wt_flags = ["-DA64_WRITE_TRACK"] if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else []
-    opt_tag = args.chunk_opt + ("_wt" if wt_flags else "")
+    # FMA codegen changes every chunk object, so a nofma build needs its own obj dir: A64_FPX_FMA3=0
+    # -> obj_O2_wt_nofma. Chunk flags only (host/gen sources never take -mfma).
+    fma3_on = os.environ.get("A64_FPX_FMA3", "1") != "0"
+    opt_tag = args.chunk_opt + ("_wt" if wt_flags else "") + ("" if fma3_on else "_nofma")
     obj_subdir = f"obj_win_{opt_tag}" if win else f"obj_{opt_tag}"
     obj_dir = os.path.join(build_dir, obj_subdir)
     if not args.dry_run:
@@ -380,7 +383,6 @@ def main():
         "-fno-unroll-loops",
         "-I" + gen_dir,
     ] + wt_flags
-    fma3_on = os.environ.get("A64_FPX_FMA3", "1") != "0"
     if fma3_on:
         print("Build: A64_FPX_FMA3 enabled (-mfma -ffp-contract=off)")
         chunk_cflags += ["-mfma", "-ffp-contract=off"]
