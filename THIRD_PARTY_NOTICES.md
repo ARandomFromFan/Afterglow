@@ -68,3 +68,11 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Source: https://github.com/sikoGD/playDB-CNT
 - License: Unlicensed / Proprietary (no license file present).
 - Policy: Do not copy, vendor, or bundle playDB-CNT source or binaries. Run playDB-CNT unmodified as an external standalone process.
+
+## EB Garamond
+- Source: https://github.com/google/fonts/tree/main/ofl/ebgaramond (files `EBGaramond[wght].ttf` and `OFL.txt`); upstream https://github.com/octaviopardo/EBGaramond12 at commit `106a4a6d377987459ae5e68673a4570f13b957fb` (the commit google/fonts' `METADATA.pb` names for that file)
+- Version: the variable font `EBGaramond[wght].ttf` instanced at `wght=400` and `wght=700` with fontTools 4.63.0, then subset to U+0020-007E, U+00A0-00FF, U+00D7, U+2013, U+2014, U+2018, U+2019, U+201C, U+201D, U+2026 (31,372 + 31,468 bytes)
+- License: SIL Open Font License 1.1 (OFL-1.1); the full text ships with the bytes in `host/posix/menu_font_serif.h`
+- Components referenced / adapted:
+  - The menu's serif (title bar, tab strip, row names) in `gpu/vk/vk_menu.cpp`, drawn from the embedded bytes by `host/posix/gdi_posix.c`; nothing is installed and no font file ships beside the game.
+- Notice: The font stays under the OFL-1.1, not the GPL; it is embedded as data, and its license text travels with it.

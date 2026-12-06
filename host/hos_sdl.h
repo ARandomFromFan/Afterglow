@@ -26,6 +26,7 @@ void hos_sdl_pixel_size(void *window, int *width, int *height);
 const uint8_t *hos_sdl_keys(int *count);   /* the keyboard by scancode (USB HID usage), 1 a key down */
 uint32_t hos_sdl_mouse_buttons(void);   /* 1 left, 2 middle, 4 right */
 void hos_sdl_window_size(void *window, int *width, int *height);   /* (in the units of the mouse's position, not pixels) */
+void hos_sdl_set_window_size(void *window, int width, int height);   /* (M4a) the menu's Window size and Resolution rows */
 void hos_sdl_icon(void *window, const char *png);   /* (SDL 3.4's PNG loader: nothing on SDL2 or an older SDL3) */
 
 /* ---- events, as the window's loop wants them ---- */
@@ -60,3 +61,6 @@ int16_t hos_sdl_pad_axis(void *pad, int axis);
 const char *hos_sdl_pad_name(void *pad);
 int32_t hos_sdl_pad_id(void *pad);
 void hos_sdl_pad_rumble(void *pad, uint16_t low, uint16_t high, uint32_t ms);
+/* (U13) what the pad is, as HOS_PAD_FAMILY_* (host/pad_sdl.c draws the Insert menu's prompts for it): SDL3's type and
+   SDL2's are different lists, so this one is normalised here and not passed through */
+int hos_sdl_pad_family(void *pad);

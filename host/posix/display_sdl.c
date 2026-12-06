@@ -27,6 +27,8 @@
 int rx_start(void *hwnd);
 void rx_resize(int width, int height);
 int hos_sdl_display_modes(int *wh, int max);   /* (host/hos_sdl.c: the display's modes, largest first) */
+int hos_posix_display_modes(int *wh, int max);   /* (M4a) the same list, cached on the thread that set SDL up */
+int hos_posix_window_resize(int width, int height);   /* (M4a) the Insert menu's size rows (HOS_LIVE_RESIZE) */
 int rx_idle(uint64_t timeout_ns);   /* (RX_VK_EXIT_IDLE: the renderer stops submitting and waits, bounded) */
 static int exit_idle_on(void) {   /* (on by default, RX_VK_EXIT_IDLE=0 turns it off; vk_replay.cpp reads it the same way) */
     static int on = -1;
@@ -221,6 +223,26 @@ int hos_display_init(void) {
     return 1;
 }
 
+/* (M4a) The display's modes, read here once and kept: SDL's list is only complete on the thread that set video up, and
+   the Insert menu asks from the renderer's thread, where it came back as two modes (f9bb5 run5). */
+static int mode_cache[64 * 2], mode_cache_n = -1;
+int hos_posix_display_modes(int *wh, int max) {
+    if (mode_cache_n < 0) mode_cache_n = hos_sdl_display_modes(mode_cache, 64);
+    const int n = max < mode_cache_n ? max : mode_cache_n;
+    for (int i = 0; i < n * 2; i++) wh[i] = mode_cache[i];
+    return n;
+}
+
+/* (M4a) The Insert menu's Window size and Resolution rows: the window follows at once, and its own pixel-size
+   change remakes the swapchain through hos_display_loop's HOS_SDL_EV_RESIZED -> rx_resize.
+   HOS_LIVE_RESIZE=0 puts both rows back on the restart. */
+int hos_posix_window_resize(int width, int height) {
+    if (!window || width < 64 || height < 64) return 0;
+    hos_sdl_set_window_size(window, width, height);
+    hos_log("display: window %dx%d (menu)", width, height);
+    return 1;
+}
+
 /* the game's thread, when NVN is up (hos_main.c): the window is made on the main thread, which waits for this */
 void hos_display_start(void) {
     if (getenv("HOS_HEADLESS") || !sdl_ready) {   /* no window: the renderer still draws, offscreen (screenshots) */
@@ -247,7 +269,7 @@ void hos_display_loop(void) {
        them; off: the four presets above, as before. Applies after a restart either way.) */
     if (getenv("HOS_DISPLAY_MODES") && atoi(getenv("HOS_DISPLAY_MODES")) != 0) {
         int modes[64 * 2];
-        const int count = hos_sdl_display_modes(modes, 64);
+        const int count = hos_posix_display_modes(modes, 64);   /* (M4a) also fills the cache the menu reads */
         char line[600];
         int k = 0;
         for (int i = 0; i < count && k < (int)sizeof line - 24; i++)

@@ -17,9 +17,10 @@ static volatile LONG nvsync;
 static HANDLE vsync_thread;
 
 /* HOS_VSYNC_HZ: vsync and present pacing rate, 30-240 (default 60) */
-/* (afterglow) HOS_VSYNC_HZ wins if set (tests); else under HOS_FPS_LIMIT_OPT the Insert menu's limit is read every call, so
-   a change applies live; else 60. The env part is cached, the menu's is not. */
+/* (afterglow) HOS_VSYNC_HZ wins if set (tests); else the Insert menu's limit is read every call, so a change applies live
+   (M7: by default, as the setter has it; HOS_FPS_LIMIT_OPT=0 turns both off); else 60. Env cached, the menu's not. */
 extern volatile int hos_fps_limit;
+int hos_fps_limit_opt_on(void);   /* (M7) rx_backend.c: the setter's HOS_FPS_LIMIT_OPT decision */
 static int vsync_hz(void) {
     static int src = -2;   /* -2 unread, >0 the env's rate, 0 the menu's, -1 neither (60) */
     if (src == -2) {
@@ -27,7 +28,7 @@ static int vsync_hz(void) {
             src = atoi(getenv("HOS_VSYNC_HZ"));
             if (src < 30) src = 30;
             if (src > 240) src = 240;
-        } else src = getenv("HOS_FPS_LIMIT_OPT") ? 0 : -1;
+        } else src = hos_fps_limit_opt_on() ? 0 : -1;
     }
     if (src > 0) return src;
     if (src == 0) {

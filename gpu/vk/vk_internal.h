@@ -53,6 +53,7 @@ struct Device {
          view_2d_of_3d = false, // (VK_EXT_image_2d_view_of_3d: a 3D texture a 2D sample instruction reads)
          coop_matrix = false,   // (VK_KHR_cooperative_matrix with its feature)
          native_mma = false;    // (HMMA on it: the cooperative matrix test passed, vk_coopmat.cpp)
+    bool pipeline_robustness = false;   // (M4b) VK_EXT_pipeline_robustness: each pipeline states its own bounds-checking
     bool eds3_polygon = false, eds3_clamp = false, eds3_blend = false, eds3_a2c = false;
     bool mesh_fallback = false;   // (afterglow) no VK_EXT_mesh_shader: task and mesh programs as compute shaders (vk_shader.cpp)
     VkPhysicalDeviceVulkan12Features vk12{};
@@ -119,6 +120,22 @@ void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind);
 extern std::atomic<bool> par_active;
 extern std::atomic<int64_t> par_lock_wait_ns, par_locks;   // (contention: the time threads waited for it)
 std::recursive_mutex& par_mutex();
+/// (M4b) Live robustness (VK_EXT_pipeline_robustness): on a capable device the Robust buffers row applies without a
+/// restart; RX_VK_LIVE_ROBUST=0 puts it back on one. Every pipeline states ROBUST_BUFFER_ACCESS_2 or DISABLED
+/// (robust_live(), vk_main.cpp).
+bool robust_live();
+int robust_state();      ///< (live only) 1 bounds-checked buffers, 0 off: what a pipeline made now gets
+void robust_fill(VkPipelineRobustnessCreateInfoEXT* r);   ///< (live only) the create info for robust_state()
+/// Splice a pipeline's explicit robustness into a create info's pNext (rb is the caller's storage). A no-op unless live.
+inline bool robust_chain(VkPipelineRobustnessCreateInfoEXT& rb, const void*& pnext) {
+    if (!robust_live()) return false;
+    robust_fill(&rb);
+    rb.pNext = pnext;
+    pnext = &rb;
+    return true;
+}
+void robust_poll();      ///< (vk_replay.cpp, once a frame) picks up the row's change, logs it
+
 int64_t par_now_ns();
 struct ParLock {
     bool on;

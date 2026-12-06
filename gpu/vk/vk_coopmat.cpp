@@ -154,6 +154,8 @@ bool run_shader(const std::vector<uint32_t>& code, std::vector<uint32_t>& data) 
     lanes.requiredSubgroupSize = 32;   // (as the programs it stands for will run: vk_main.cpp)
     if (dev.sg32_stages & VK_SHADER_STAGE_COMPUTE_BIT) cpi.stage.pNext = &lanes;
     cpi.layout = layout;
+    VkPipelineRobustnessCreateInfoEXT rb{};   // (M4b: made once, at the start: it keeps the state it was made with)
+    robust_chain(rb, cpi.pNext);
     VkPipeline pipeline{};
     const VkResult pr = module ? vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipeline)
                                : VK_ERROR_INITIALIZATION_FAILED;

@@ -601,6 +601,7 @@ int FillRect(HDC dc, const RECT *r, HBRUSH b);
 int SetBkMode(HDC dc, int mode);
 COLORREF SetTextColor(HDC dc, COLORREF c);
 UINT SetTextAlign(HDC dc, UINT align);
+int SetTextCharacterExtra(HDC dc, int extra);
 BOOL TextOutA(HDC dc, int x, int y, LPCSTR s, int n);
 BOOL GetTextExtentPoint32A(HDC dc, LPCSTR s, int n, SIZE *size);
 

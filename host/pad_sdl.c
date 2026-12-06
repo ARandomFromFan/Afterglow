@@ -24,11 +24,12 @@ enum { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_BACK, BTN_GUIDE, BTN_START, BTN_LSTICK, B
 enum { AX_LX, AX_LY, AX_RX, AX_RY, AX_LT, AX_RT };
 
 #define MAX_PADS 8
-static struct { void *gc; int32_t id; uint16_t rumble_lo, rumble_hi; int64_t rumble_ns; } pads[MAX_PADS];
+static struct { void *gc; int32_t id; int family; uint16_t rumble_lo, rumble_hi; int64_t rumble_ns; } pads[MAX_PADS];
 static SRWLOCK state_lock = SRWLOCK_INIT;
 static uint64_t state_buttons;
 static int32_t state_stick[4];
 static int state_count;
+static int state_family;   /* (U13) the first open controller's HOS_PAD_FAMILY_*, 0 with none */
 static volatile LONG rumble_low, rumble_high;   /* 0..65535, set by the vibration HLE */
 
 static int32_t stick_value(int16_t v, int flip) {
@@ -97,9 +98,14 @@ static void pads_poll(void) {
                 if (!gc) continue;
                 pads[slot].gc = gc;
                 pads[slot].id = hos_sdl_pad_id(gc);
+                pads[slot].family = hos_sdl_pad_family(gc);
                 pads[slot].rumble_lo = pads[slot].rumble_hi = 0;
                 pads[slot].rumble_ns = 0;
-                hos_log("hid: controller \"%s\" connected (SDL)", hos_sdl_pad_name(gc));
+                /* (U13) the family is what the Insert menu draws its button prompts for: say which it saw, once */
+                hos_log("hid: controller \"%s\" connected (SDL): %s", hos_sdl_pad_name(gc),
+                        pads[slot].family == HOS_PAD_FAMILY_PLAYSTATION ? "PlayStation"
+                        : pads[slot].family == HOS_PAD_FAMILY_SWITCH ? "Switch"
+                        : pads[slot].family == HOS_PAD_FAMILY_XBOX ? "Xbox" : "type unknown, drawn as Xbox");
             }
         }
         uint64_t b = 0;
@@ -128,10 +134,13 @@ static void pads_poll(void) {
                 pads[i].rumble_ns = now;
             }
         }
+        int family = 0;   /* (U13) the first one open that SDL named */
+        for (int i = 0; i < MAX_PADS && !family; i++) family = pads[i].gc ? pads[i].family : 0;
         AcquireSRWLockExclusive(&state_lock);
         state_buttons = b;
         memcpy(state_stick, s, sizeof s);
         state_count = count;
+        state_family = family;
         ReleaseSRWLockExclusive(&state_lock);
 }
 
@@ -178,6 +187,15 @@ int hos_sdl_pads(uint64_t *buttons, int32_t stick[4]) {
             stick[k] = state_stick[k];
     ReleaseSRWLockShared(&state_lock);
     return n;
+}
+
+/* (U13) the first open controller's family (HOS_PAD_FAMILY_*), 0 with none: the Insert menu's button prompts draw the
+   mark of the button the player's thumb presses, which for a Nintendo pad is not the letter the game's hint names. */
+int hos_pad_family(void) {
+    AcquireSRWLockShared(&state_lock);
+    const int f = state_family;
+    ReleaseSRWLockShared(&state_lock);
+    return f;
 }
 
 /* Vibration from the game (0..1 amplitudes of the low and high bands), for the pads that rumble. */

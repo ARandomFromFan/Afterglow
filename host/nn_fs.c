@@ -276,6 +276,14 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     RET(0);
 }
 
+/* (U7) a movie is playing. The game's own decoder (the .bk2 movies; Bink linked statically, symbols stripped) leaves no
+   HLE trace, but it reads the movie file steadily: the renderer pillarboxes such a picture on an ultrawide screen
+   (host/rx_backend.c hands this to it as AgVkHost.movie_active). */
+static int64_t movie_read_ns;
+static int movie_path(const char *p) { return strstr(p, "/movie/") || strstr(p, "\\movie\\"); }
+int hos_movie_file_active(void) {
+    return movie_read_ns && hos_now_ns() - movie_read_ns < 750000000LL;   /* (750 ms: a Bink read can come in bursts) */
+}
 static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t size) {
     Handle *fh = get_handle(c, id);
     uint64_t done = 0;
@@ -312,6 +320,7 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
             hos_log("fs: read into watched memory: %s at %lld, %llu bytes to %#llx", fh->path, (long long)off,
                     (unsigned long long)done, (unsigned long long)buf);
     }
+    if (done && movie_path(fh->path)) movie_read_ns = hos_now_ns();   /* (U7) a movie is playing */
     return done;
 }
 
@@ -359,6 +368,7 @@ HLE(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl) {
 HLE(_ZN2nn2fs9FlushFileENS0_10FileHandleE) { FlushFileBuffers(get_handle(c, ARG(0))->h); RET(0); }
 HLE(_ZN2nn2fs9CloseFileENS0_10FileHandleE) {
     Handle *fh = get_handle(c, ARG(0));
+    if (movie_path(fh->path)) movie_read_ns = 0;   /* (U7) the movie file is closed: no movie, whatever the window says */
     if (hos_trace || fs_trace()) hos_log("fs: CloseFile(handle=%llu, path=%s)", (unsigned long long)ARG(0), fh->path);
     CloseHandle(fh->h);
     free_handle(ARG(0));

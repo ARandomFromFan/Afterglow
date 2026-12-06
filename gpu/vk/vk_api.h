@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define AGVK_API_VERSION 11
+#define AGVK_API_VERSION 14
 
 /* (afterglow) the controls' names (host/nn_hid.c, host/pad_sdl.c, the pad_ and key_ lines of afterglow_options.ini):
    the Switch's buttons in nn::hid's bit order, and a gamepad's inputs by position, SDL's order (the bottom face
@@ -26,6 +26,10 @@ enum { HOS_PAD_SOUTH, HOS_PAD_EAST, HOS_PAD_WEST, HOS_PAD_NORTH, HOS_PAD_BACK, H
        HOS_PAD_LSTICK, HOS_PAD_RSTICK, HOS_PAD_LSHOULDER, HOS_PAD_RSHOULDER, HOS_PAD_UP, HOS_PAD_DOWN, HOS_PAD_LEFT,
        HOS_PAD_RIGHT, HOS_PAD_LTRIGGER, HOS_PAD_RTRIGGER, HOS_PAD_N };
 enum { HOS_BIND_PAD, HOS_BIND_KEY };
+/* (U13) what kind of pad the player holds, for the Insert menu's button prompts (it draws the mark the thumb presses):
+   SDL's own type, normalised in host/hos_sdl.c because SDL2 and SDL3 number theirs differently. UNKNOWN draws the Xbox
+   letters, and is what a run with no controller has. The menu's Controller type row uses the same numbers. */
+enum { HOS_PAD_FAMILY_UNKNOWN, HOS_PAD_FAMILY_XBOX, HOS_PAD_FAMILY_PLAYSTATION, HOS_PAD_FAMILY_SWITCH };
 /* keys only (HOS_BIND_KEY), after the Switch's buttons: the left stick's and the camera's directions */
 enum { HOS_KEY_MOVE_UP = HOS_SW_N, HOS_KEY_MOVE_DOWN, HOS_KEY_MOVE_LEFT, HOS_KEY_MOVE_RIGHT, HOS_KEY_CAM_UP,
        HOS_KEY_CAM_DOWN, HOS_KEY_CAM_LEFT, HOS_KEY_CAM_RIGHT, HOS_KEY_N };
@@ -102,6 +106,15 @@ typedef struct AgVkHost {
     void (*set_fps_limit)(int hz);   /* (afterglow) the Insert menu's FPS limit: nn_vi.c paces vsync at it, 0 uncapped */
     int (*display_modes)(int *wh, int max);   /* (afterglow) the display's modes as WxH pairs, largest first: the count */
     void (*set_no_reverb)(int on);   /* (afterglow) the Insert menu's Reverb row: 1 leaves the audio dry */
+    /* (M4a) the Insert menu's Window size and Resolution rows: resize the window at once, in the window units
+       hos_sdl_window took at boot; (T86) off by default, HOS_LIVE_RESIZE=1 applies them while the game runs.
+       The window's own pixel-size change remakes the swapchain. */
+    int (*window_resize)(int width, int height);   /* (M4a) 0 when the window did not take it */
+    /* (U7) a movie is playing: a romfs movie file was read within the last 750 ms (host/nn_fs.c) */
+    int (*movie_active)(void);
+    /* (U13) the first open controller's family (HOS_PAD_FAMILY_*): what the Insert menu draws its prompts for.
+       HOS_PAD_FAMILY_UNKNOWN with no controller, and until the pad thread has read one (host/pad_sdl.c) */
+    int (*pad_family)(void);
 } AgVkHost;
 
 /* what the back end gives the executable: the rx_* functions (gpu/render/rx_nvn.h, rx_core) */

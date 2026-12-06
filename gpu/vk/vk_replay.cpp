@@ -2645,6 +2645,12 @@ void do_present(const nvn_tex* t, const int crop[4]) {
                 if (src) image_barrier(r.cmd, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
                 image_barrier(r.cmd, shot_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                 blit_crop(r.cmd, src, sw, sh, crop, shot_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kShotW, kShotH);
+                static const bool shot_overlay = getenv("RX_VK_SHOT_OVERLAY") != nullptr;
+                if (shot_overlay) {
+                    static bool said;   // (M1b: which order each destination gets, once, for the report)
+                    if (!said) said = true, logf("vk: the shot's overlay image is VK_FORMAT_R8G8B8A8_UNORM: the menu's bytes as R,G,B,A");
+                    menu_record(r.cmd, shot_image, (int)(presents % 3), kShotW, kShotH, true);
+                }
                 image_barrier(r.cmd, shot_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                 const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kShotW, kShotH, 1}};
                 vkCmdCopyImageToBuffer(r.cmd, shot_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot_bufs[presents & 1], 1, &c);
@@ -2682,6 +2688,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
                 if (old) wait_value(old);
             }
         }
+        robust_poll();   // (M4b) the Robust buffers row's live change, once a frame (a no-op unless the knob is on)
         if (presents % 300 == 0) pipeline_cache_save(false);
         {   // (RX_VK_DUMP_KEY: F9 dumps the next frame, 8 times at most)
             static const bool dump_key = getenv("RX_VK_DUMP_KEY") != nullptr;
@@ -3110,8 +3117,24 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     VkImage dst = dev.swap_images[index];
     full_barrier(f.cmd);   // (after the game's work for the frame: earlier submits on this queue)
     image_barrier(f.cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    const bool preserve_stretch = host && host->aspect_ratio && host->aspect_ratio() > 1.0f;
-    const PresentRect rect = present_rect(sw, sh, crop, dev.swap_extent.width, dev.swap_extent.height, preserve_stretch);
+    // (U7) HOS_MOVIE_PILLARBOX=1: a pre-rendered movie is drawn across the whole picture, so an ultrawide screen stretches it. Only
+    // a movie is playing (host/nn_fs.c): such frames go in the middle 16:9, the scene keeps the whole width.
+    static const bool pillarbox = getenv("HOS_MOVIE_PILLARBOX") && atoi(getenv("HOS_MOVIE_PILLARBOX")) != 0;
+    const uint32_t dw = dev.swap_extent.width, dh = dev.swap_extent.height;
+    const bool movie = pillarbox && host && host->movie_active && host->movie_active() != 0 &&
+                       (uint64_t)dw * 9 > (uint64_t)dh * 16;
+    const bool preserve_stretch = !movie && host && host->aspect_ratio && host->aspect_ratio() > 1.0f;
+    PresentRect rect = present_rect(sw, sh, crop, dw, dh, preserve_stretch);
+    static bool logged_movie;
+    if (movie) {   // 16:9, centred, the bars cleared black below
+        uint32_t w = (uint32_t)((uint64_t)dh * 16 / 9);
+        if (w > dw) w = dw;
+        rect = {(dw - w) / 2, 0, w ? w : 1, dh};
+        if (!logged_movie) logf("vk: movie: pillarboxed %ux%u in %ux%u at present %lld (HOS_MOVIE_PILLARBOX)", rect.w, rect.h, dw, dh, (long long)presents);
+    } else if (pillarbox && logged_movie) {
+        logf("vk: movie: off, the picture as it comes (%ux%u) at present %lld", dw, dh, (long long)presents);
+    }
+    logged_movie = movie;
     const bool has_bars = rect.x || rect.y || rect.w != dev.swap_extent.width || rect.h != dev.swap_extent.height;
     if (has_bars) {
         const VkClearColorValue black{0.0f, 0.0f, 0.0f, 1.0f};
@@ -3139,7 +3162,13 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
         vkCmdCopyImageToBuffer(f.cmd, log_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, l.buf, 1, &c);
         l.used = true, l.at = prof_now(), l.seq = seq++, l.kind = present_kind.load();
     }
-    menu_record(f.cmd, dst, log_slot, dev.swap_extent.width, dev.swap_extent.height);
+    {   // (M1b) the menu's bytes in the order this swapchain's image takes, logged once
+        static bool said;
+        const bool dst_rgba = swap_format_rgba(dev.swap_format);
+        if (!said) said = true, logf("vk: the swapchain's image is %s: the menu's bytes as %s", swap_format_name(dev.swap_format),
+                                     dst_rgba ? "R,G,B,A" : "B,G,R,A");
+        menu_record(f.cmd, dst, log_slot, dev.swap_extent.width, dev.swap_extent.height, dst_rgba);
+    }
     image_barrier(f.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     vkEndCommandBuffer(f.cmd);
     // after the image's acquisition. (Not on the timeline: one queue runs submits in order, and a wait for a value

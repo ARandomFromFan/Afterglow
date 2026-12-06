@@ -241,6 +241,39 @@ bool pick_device() {
     return true;
 }
 
+}   // (M4b) the four entry points below are agvk's (vk_internal.h), not this file's: out of the anonymous namespace
+
+// ---- (M4b) live robustness: the Robust buffers row without a restart (RX_VK_LIVE_ROBUST=1; else restart) ------------
+// The device enables both features whatever the row says, every pipeline states which it wants; a change re-keys or remakes them.
+static bool g_robust_live = false;
+static std::atomic<int> g_robust_state{1};   // 1 bounds-checked, 0 off
+
+bool robust_live() { return g_robust_live; }
+int robust_state() { return g_robust_state.load(std::memory_order_relaxed); }
+
+void robust_fill(VkPipelineRobustnessCreateInfoEXT* r) {
+    *r = VkPipelineRobustnessCreateInfoEXT{VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT};
+    const bool on = robust_state() != 0;
+    r->storageBuffers = on ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2
+                           : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+    r->uniformBuffers = r->storageBuffers;
+    // (vertex reads are the core feature's (robustBufferAccess): robustness2 covers storage and uniform buffers)
+    r->vertexInputs = on ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS
+                         : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+    r->images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT;   // (robustImageAccess2 stays off, as it was)
+}
+
+void robust_poll() {
+    if (!g_robust_live) return;
+    const int want = opts.robust == 1 ? 0 : 1;   // (the row: 0 Auto on, 1 Off, 2 On)
+    if (want == g_robust_state.load(std::memory_order_relaxed)) return;
+    g_robust_state.store(want, std::memory_order_release);
+    logf("vk: robust buffers %s (live): pipelines made from now on say %s; the ones already made keep what they were made with",
+         want ? "on" : "off", want ? "ROBUST_BUFFER_ACCESS_2" : "DISABLED");
+}
+
+namespace {   // (M4b) ... and back in, the file's own helpers continue (the same unnamed namespace)
+
 bool create_device() {
     uint32_t n = 0;
     vkEnumerateDeviceExtensionProperties(dev.physical, nullptr, &n, nullptr);
@@ -261,6 +294,7 @@ bool create_device() {
     optional(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, dev.dynamic_state3);
     optional(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, dev.depth_clip_control);
     optional(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, dev.null_descriptor);
+    optional(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME, dev.pipeline_robustness);   // (M4b) per-pipeline bounds-checking, live
     optional(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, dev.index_uint8);
     optional(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, dev.push_descriptor);
     optional(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME, dev.conditional_rendering);
@@ -330,6 +364,8 @@ bool create_device() {
     if (dev.view_2d_of_3d) *tail = &v2d3d, tail = &v2d3d.pNext;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     if (dev.coop_matrix) *tail = &coop, tail = &coop.pNext;
+    VkPhysicalDevicePipelineRobustnessFeaturesEXT probust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
+    if (dev.pipeline_robustness) *tail = &probust, tail = &probust.pNext;
     vkGetPhysicalDeviceFeatures2(dev.physical, &f);
     dev.view_2d_of_3d = dev.view_2d_of_3d && v2d3d.sampler2DViewOf3D;
     coop.cooperativeMatrixRobustBufferAccess = VK_FALSE;
@@ -358,7 +394,22 @@ bool create_device() {
         }
         return v != 1;   // (Auto and On: on)
     }();
-    const bool robust_ok = robust && robust2.robustBufferAccess2 && f.features.robustBufferAccess;
+    // (M4b) live robustness: the device enables both bounds-checked buffer features whatever the row says, and every
+    // pipeline states which (robust_fill); RX_VK_LIVE_ROBUST=1, and a device with them, keeps the row live.
+    const bool robust_can = robust2.robustBufferAccess2 && f.features.robustBufferAccess;
+    static const bool robust_live_knob = getenv("RX_VK_LIVE_ROBUST") && atoi(getenv("RX_VK_LIVE_ROBUST")) != 0;
+    g_robust_live = robust_live_knob && dev.pipeline_robustness && probust.pipelineRobustness && robust_can;
+    if (g_robust_live) {
+        probust.pipelineRobustness = VK_TRUE;
+        logf("vk: robust buffers: live (VK_EXT_pipeline_robustness and robustBufferAccess2), the row applies without a restart");
+    } else if (robust_live_knob) {
+        logf("vk: robust buffers: live robustness off (%s): the row keeps its restart",
+             !dev.pipeline_robustness ? "no VK_EXT_pipeline_robustness"
+             : !probust.pipelineRobustness ? "no pipelineRobustness feature"
+             : !robust2.robustBufferAccess2 ? "no robustBufferAccess2" : "no robustBufferAccess");
+    }
+    const bool robust_ok = g_robust_live || (robust && robust_can);
+    g_robust_state.store(opts.robust == 1 ? 0 : 1, std::memory_order_relaxed);
     robust2.robustBufferAccess2 = robust_ok ? VK_TRUE : VK_FALSE;
     robust2.robustImageAccess2 = VK_FALSE;
     dev.null_descriptor = dev.null_descriptor && robust2.nullDescriptor;
@@ -572,8 +623,9 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     vkGetSwapchainImagesKHR(dev.device, sc, &n, nullptr);
     dev.swap_images.resize(n);
     vkGetSwapchainImagesKHR(dev.device, sc, &n, dev.swap_images.data());
-    logf("vk: swapchain %ux%u, %u images, %s", width, height, n,
-         mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo");
+    logf("vk: swapchain %ux%u, %u images, %s, %s (%d)", width, height, n,
+         mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo",
+         swap_format_name(fmt.format), (int)fmt.format);
     return true;
 }
 

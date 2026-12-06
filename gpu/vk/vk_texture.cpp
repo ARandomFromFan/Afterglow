@@ -309,6 +309,8 @@ bool astc_ready() {
     ci.stage.module = m;
     ci.stage.pName = "main";
     ci.layout = astc_layout;
+    VkPipelineRobustnessCreateInfoEXT rb{};   // (M4b: built once, on first use: it keeps the state it was made with)
+    robust_chain(rb, ci.pNext);
     const VkResult r = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &astc_pipe);
     vkDestroyShaderModule(dev.device, m, nullptr);
     if (r != VK_SUCCESS) return false;
@@ -437,6 +439,8 @@ bool bc_ready() {
     ci.stage.module = m;
     ci.stage.pName = "main";
     ci.layout = bc_layout;
+    VkPipelineRobustnessCreateInfoEXT rb{};   // (M4b: built once, on first use: it keeps the state it was made with)
+    robust_chain(rb, ci.pNext);
     const VkResult r = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &bc_pipe);
     vkDestroyShaderModule(dev.device, m, nullptr);
     if (r != VK_SUCCESS) return false;
@@ -824,6 +828,8 @@ bool unswizzle_ready() {
     ci.stage.module = m;
     ci.stage.pName = "main";
     ci.layout = unsw_layout;
+    VkPipelineRobustnessCreateInfoEXT rb{};   // (M4b: built once, on first use: it keeps the state it was made with)
+    robust_chain(rb, ci.pNext);
     const VkResult r = vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &unsw_pipe);
     vkDestroyShaderModule(dev.device, m, nullptr);
     if (r != VK_SUCCESS) return false;

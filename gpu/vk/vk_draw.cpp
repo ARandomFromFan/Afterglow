@@ -721,6 +721,7 @@ void skip_report_impl(double frames) {
     }
 }
 std::atomic<int64_t> st_pipelines, st_links, st_link_us;
+std::atomic<int64_t> retired_compute{0};   // (M4b) compute pipelines of the other robustness state, kept alive (shortcut)
 std::atomic<int64_t> st_pipeline_us;
 double st_wait_ms;
 
@@ -729,6 +730,28 @@ bool depth_aspect(VkFormat f) {
 }
 
 // (afterglow) A driver's compiler that faults on a shader (amdvlk64.dll on a mesh program, Hookshot issue 26) costs that one draw, not the game
+// (M4b) every pipeline created through here states its robustness when the live knob is on (vk_main.cpp robust_fill): the
+// create info is copied, so the caller's struct stays const
+static inline const VkGraphicsPipelineCreateInfo* robust_graphics_ci(const VkGraphicsPipelineCreateInfo* ci,
+                                                                   VkGraphicsPipelineCreateInfo& local,
+                                                                   VkPipelineRobustnessCreateInfoEXT& rb) {
+    if (!ci || !robust_live()) return ci;
+    local = *ci;
+    const void* next = local.pNext;
+    robust_chain(rb, next);
+    local.pNext = next;
+    return &local;
+}
+static inline const VkComputePipelineCreateInfo* robust_compute_ci(const VkComputePipelineCreateInfo* ci,
+                                                                 VkComputePipelineCreateInfo& local,
+                                                                 VkPipelineRobustnessCreateInfoEXT& rb) {
+    if (!ci || !robust_live()) return ci;
+    local = *ci;
+    const void* next = local.pNext;
+    robust_chain(rb, next);
+    local.pNext = next;
+    return &local;
+}
 #ifdef _WIN32
 __declspec(noinline) VkResult guarded_graphics(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* ci, VkPipeline* pl) {
     if (ci && ci->pInputAssemblyState && ci->pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && !ci->pTessellationState) {
@@ -736,6 +759,9 @@ __declspec(noinline) VkResult guarded_graphics(VkPipelineCache cache, const VkGr
         assert(false && "PATCH_LIST requires pTessellationState");
         abort();
     }
+    VkGraphicsPipelineCreateInfo local{};
+    VkPipelineRobustnessCreateInfoEXT rb{};
+    ci = robust_graphics_ci(ci, local, rb);
     __try {
         return vkCreateGraphicsPipelines(dev.device, cache, 1, ci, nullptr, pl);
     } __except (1) {
@@ -743,6 +769,9 @@ __declspec(noinline) VkResult guarded_graphics(VkPipelineCache cache, const VkGr
     }
 }
 __declspec(noinline) VkResult guarded_compute(VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* pl) {
+    VkComputePipelineCreateInfo local{};
+    VkPipelineRobustnessCreateInfoEXT rb{};
+    ci = robust_compute_ci(ci, local, rb);
     __try {
         return vkCreateComputePipelines(dev.device, cache, 1, ci, nullptr, pl);
     } __except (1) {
@@ -794,6 +823,9 @@ VkResult guarded_graphics(VkPipelineCache cache, const VkGraphicsPipelineCreateI
         abort();
     }
     install_driver_fault_guard();
+    VkGraphicsPipelineCreateInfo local{};
+    VkPipelineRobustnessCreateInfoEXT rb{};
+    ci = robust_graphics_ci(ci, local, rb);
     if (sigsetjmp(fault_jmp, 1) != 0) {
         logf("vk: the driver faulted compiling a graphics pipeline: that one is left out");
         return VK_ERROR_UNKNOWN;
@@ -805,6 +837,9 @@ VkResult guarded_graphics(VkPipelineCache cache, const VkGraphicsPipelineCreateI
 }
 VkResult guarded_compute(VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* pl) {
     install_driver_fault_guard();
+    VkComputePipelineCreateInfo local{};
+    VkPipelineRobustnessCreateInfoEXT rb{};
+    ci = robust_compute_ci(ci, local, rb);
     if (sigsetjmp(fault_jmp, 1) != 0) {
         logf("vk: the driver faulted compiling a compute pipeline: that one is left out");
         return (VkResult)-77;
@@ -850,10 +885,10 @@ uint64_t program_wm_sig(const Program& p) {
 }
 
 // ---- (afterglow) The precompile, as TotK Recomp's (runtime/vk_pipeline.c vk_pipeline_prewarm, keys in pipeline-keys.bin): each
-// pipeline the game asks for is noted in afterglow_pipelines.bin, by what built it; a release build, before the game starts,
+// pipeline the game asks for is noted in afterglow_pipelines.bin, by what built it; before the game starts, the renderer
 // makes every kept program ready and builds every noted pipeline on all the CPUs (the driver's own cache, afterglow_vk_pipelines.bin,
-// makes that quick), so that nothing is built during play. RX_VK_PRECOMPILE=1: in any build; =0: off. A build with
-// RX_RELEASE=1 (nx2/build.py) has it on. The notes are written in every build ----
+// makes that quick), so that nothing is built during play. (T86) Off by default; RX_VK_PRECOMPILE=1 turns it on.
+// The notes are written in every build ----
 std::mutex note_mu;
 FILE* note_file = nullptr;
 std::unordered_set<uint64_t> noted;   // (a pipeline once in the file, however many runs meet it)
@@ -1154,6 +1189,9 @@ void state_list_prepare(void (*progress)(size_t done, size_t total)) {
 // each program's two shader libraries once, for the driver's own cache to keep; a draw that needs a pipeline nothing has built gets
 // them back from that cache, links them on the spot, and draws at once. The worker's full build then takes over. Needs the blend,
 // polygon, clamp and alpha-to-coverage state dynamic, or those would be in the libraries too. RX_VK_GPL=1: on ----
+/// (M4b) What a pipeline's robustness adds to its key, 0 when the live knob is off. A row change re-keys the next lookup,
+/// and the pipeline it used before stays in the cache, alive, for the draws already recorded with it.
+static inline int robust_key_part() { return robust_live() ? robust_state() + 1 : 0; }
 bool gpl_wanted() {
     static const bool on = dev.graphics_pipeline_library && dev.eds3_blend && dev.eds3_polygon && dev.eds3_clamp && dev.eds3_a2c &&
                            getenv("RX_VK_GPL") != nullptr;   // (off until the driver step is safe: linked cold, the libraries stall the draw)
@@ -1162,7 +1200,7 @@ bool gpl_wanted() {
 std::mutex gpl_mu;
 std::unordered_map<uint64_t, VkPipeline> gpl_libs;
 VkPipeline gpl_part(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, uint64_t key) {
-    key = mix(key, (uint64_t)part);
+    key = mix(key, (uint64_t)part | (uint64_t)robust_key_part() << 8);
     {
         std::lock_guard lk(gpl_mu);
         if (auto it = gpl_libs.find(key); it != gpl_libs.end()) return it->second;
@@ -1200,6 +1238,8 @@ VkPipeline gpl_link(const Program& p, const NvnState& s, const Targets& at, VkPr
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     ci.pNext = &li;
     ci.layout = p.layout;
+    VkPipelineRobustnessCreateInfoEXT rb{};
+    robust_chain(rb, ci.pNext);
     VkPipeline pl = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &pl) != VK_SUCCESS) return VK_NULL_HANDLE;
     return pl;
@@ -1225,6 +1265,7 @@ bool pipe_same(uint64_t prog, uint64_t variant, int topo, uint32_t samples, int 
 struct PipeFast {
     bool on = false;
     PipeEntry* pe = nullptr;
+    int rob = 0;   // (M4b) robust_key_part() of the entry: a memo of the other state is not the same pipeline
     uint64_t prog = 0, variant = 0;
     int topo = 0, n = 0, nvattr = 0;
     uint32_t samples = 0, depth = 0, blend_en = 0, chmask = 0, poly = 0, clamp = 0, a2c = 0;
@@ -1273,6 +1314,7 @@ uint64_t pipeline_key(const Program& p, const NvnState& s, const Targets& at, Vk
     if (!dev.eds3_polygon) key = mix(key, (uint64_t)s.poly.mode);
     if (!dev.eds3_clamp) key = mix(key, (uint64_t)depth_clamp_effective(s));
     if (!dev.eds3_a2c) key = mix(key, (uint64_t)s.ms.a2c);
+    if (const int rob = robust_key_part()) key = mix(key, (uint64_t)rob);   // (M4b) what it is made with, when live
     return key;
 }
 
@@ -1289,8 +1331,9 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     const int topo_c = topology_class(topo);
     const uint32_t blend_en = (uint32_t)s.color.blend_en, chmask = s.chmask.mask, poly = (uint32_t)s.poly.mode;
     const uint32_t clamp = depth_clamp_effective(s) ? 1u : 0u, a2c = s.ms.a2c ? 1u : 0u;
+    const int rob = robust_key_part();
     for (const PipeFast& f : pipe_fast)
-        if (f.on && f.pe &&
+        if (f.on && f.pe && f.rob == rob &&
             pipe_same((uint64_t)(uintptr_t)&p, p.variant, topo_c, (uint32_t)at.samples, at.n, (uint32_t)at.depth_format,
                       formats, s.nvattr, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c, f.prog, f.variant, f.topo,
                       f.samples, f.n, f.depth, f.formats, f.nvattr, f.vattr, f.div, f.blend_en, f.blend, f.chmask, f.poly,
@@ -1302,7 +1345,7 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
         if (!e) return e;
         if (!(pipe_fast[0].on && pipe_fast[0].pe == e)) pipe_fast[1] = pipe_fast[0];
         PipeFast& f = pipe_fast[0];
-        f.on = true, f.pe = e, f.prog = (uint64_t)(uintptr_t)&p, f.variant = p.variant, f.topo = topo_c;
+        f.on = true, f.pe = e, f.rob = rob, f.prog = (uint64_t)(uintptr_t)&p, f.variant = p.variant, f.topo = topo_c;
         f.samples = (uint32_t)at.samples, f.n = at.n, f.depth = (uint32_t)at.depth_format, f.nvattr = s.nvattr;
         f.blend_en = blend_en, f.chmask = chmask, f.poly = poly, f.clamp = clamp, f.a2c = a2c;
         std::memcpy(f.formats, formats, sizeof formats);
@@ -3498,6 +3541,10 @@ VkPipeline clear_pipeline(const Targets& at, int index, uint32_t mask, int kind)
     }
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     ci.pNext = &ri;
+    {   // (M4b) the same robustness as the game's pipelines
+        VkPipelineRobustnessCreateInfoEXT rb{};
+        robust_chain(rb, ci.pNext);
+    }
     ci.stageCount = 2, ci.pStages = st;
     ci.pVertexInputState = &vi, ci.pInputAssemblyState = &ia, ci.pViewportState = &vp, ci.pRasterizationState = &rs;
     ci.pMultisampleState = &ms, ci.pDepthStencilState = &ds, ci.pColorBlendState = &bs, ci.pDynamicState = &dy;
@@ -5090,14 +5137,17 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                 return;
             }
     }
-    // Not ready (translating, or its pipeline building): left out of the frame when its targets hold an earlier
-    // frame's picture already, which shows for a frame without it; waited for otherwise (a pass drawn once, a target
-    // made this frame), as totk-pc-recomp's TOTK_PIPE_SKIP rule. RX_VK_PIPE_WAIT=1: always waited for.
-    // (waited for by default: a draw left out showed as missing geometry in races, where many programs are new;
-    // RX_VK_PIPE_SKIP=1: left out when its targets hold an earlier frame's picture, as before)
-    // (afterglow: left out by default. Waiting, Ocarina froze 0.2-3 s at each area's first new programs, the most reported stutter;
-    // RX_VK_PIPE_SKIP=0: waited for, as mkw-recomp needs)
-    static const bool always_wait = getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 0;
+    // Not ready (translating, or its pipeline building): waited for, as mkw-recomp needs. RX_VK_PIPE_SKIP=1: left out
+    // of the frame instead when its targets hold an earlier frame's picture already (which shows for a frame without
+    // it), as totk-pc-recomp's TOTK_PIPE_SKIP rule did; waited for otherwise (a pass drawn once, a target made this frame).
+    // (left out, a draw showed as missing geometry in races, where many programs are new, and the title press dropped a
+    // glow draw into a persistent target, so the copy after it showed a black bar over "PRESS ANY BUTTON" for a frame
+    // (2/2 user launches). The skip was the default because waiting froze 0.2-3 s at each area's first new programs in
+    // Ocarina, the most reported stutter there; here 3+3 corridor runs, cold caches, skip against wait: 45.9 against 45.5
+    // fps with the ranges overlapping (the best of the six was a wait run), MainThread +0.6 ms/frame, and no corridor
+    // frame over 50 ms in either arm. The wait's one cost was a 2.1 s freeze loading into the corridor, where the skip
+    // shows the black bar instead; with the shader cache warm it was 0.1 s, so a second launch pays nothing.)
+    static const bool always_wait = !getenv("RX_VK_PIPE_SKIP") || atoi(getenv("RX_VK_PIPE_SKIP")) == 0;
     const bool may_skip = !always_wait && targets_persistent(at);
     auto wait_for = [&](const std::atomic<bool>& ready) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -5731,6 +5781,8 @@ bool movie_upscale(VkCommandBuffer cmd, uint32_t in_handle, uint32_t out_handle,
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr};
         ci.layout = layout;
+        VkPipelineRobustnessCreateInfoEXT rb{};   // (M4b: built once, on first use: it keeps the state it was made with)
+        robust_chain(rb, ci.pNext);
         if (vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
         vkDestroyShaderModule(dev.device, m, nullptr);
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -5938,6 +5990,8 @@ static bool typed_upscale(VkCommandBuffer cmd, VkImageView input_view, VkImageVi
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr};
         ci.layout = layout;
+        VkPipelineRobustnessCreateInfoEXT rb{};   // (M4b: built once, on first use: it keeps the state it was made with)
+        robust_chain(rb, ci.pNext);
         if (vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
         vkDestroyShaderModule(dev.device, m, nullptr);
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -6048,9 +6102,8 @@ bool taau_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
 }
 
 bool precompile_wanted() {
-    bool on = false;   /* off unless RX_VK_PRECOMPILE=1: no build defines a release flag */
-    if (const char* e = getenv("RX_VK_PRECOMPILE")) on = atoi(e) != 0;
-    return on;
+    const char* e = getenv("RX_VK_PRECOMPILE");
+    return e && atoi(e) != 0;
 }
 std::string prepared_path() {
     char exe[MAX_PATH];
@@ -6273,8 +6326,11 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
                 VkPipeline made = VK_NULL_HANDLE;
                 if (guarded_compute(pcache, &ci, &made) != VK_SUCCESS) made = VK_NULL_HANDLE;
                 std::lock_guard lk(pre->mu);
-                if (!pre->abandoned) p.compute_pipeline = made;
-                else if (made) vkDestroyPipeline(dev.device, made, nullptr);   // (the game went on: it builds its own)
+                if (!pre->abandoned) {
+                    p.compute_pipeline = made;
+                    // (M4b) the robustness it was made with, so a change of the row makes it again
+                    if (made) p.compute_robust.store(robust_live() ? robust_state() : -1, std::memory_order_relaxed);
+                } else if (made) vkDestroyPipeline(dev.device, made, nullptr);   // (the game went on: it builds its own)
             } else {
                 PipeNote& n = *notes[i - computes.size()];
                 const Program* p = program_find(n.prog, n.variant);
@@ -6482,6 +6538,12 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     // 2026-11-08). The dispatch waits up to 50 ms for it, which covers NVIDIA's compiles; one still compiling after that is left
     // out until it is ready, as graphics draws are. RX_VK_COMPUTE_WAIT=1: waited for, as before)
     static const bool compute_wait = getenv("RX_VK_COMPUTE_WAIT") != nullptr;
+    // (M4b) live robustness: a pipeline made with the other state is made again here, on the same worker path as a first
+    // build (the old one is kept alive, see retire_compute)
+    const int rstate = robust_live() ? robust_state() : -1;
+    if (rstate >= 0 && p.compute_pipeline && p.compute_robust.load(std::memory_order_relaxed) != rstate &&
+        p.compute_state.load(std::memory_order_acquire) == 2)
+        p.compute_state.store(0, std::memory_order_release);
     if (!compute_wait && !p.compute_pipeline && !taau_key(p.key) && p.compute_state.load(std::memory_order_acquire) != 2) {
         int none = 0;
         const bool fresh = p.compute_state.compare_exchange_strong(none, 1);
@@ -6491,7 +6553,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
             // (issue 496: one at a time on Intel. RX_VK_COMPUTE_SERIAL=1 or 0 says so on any GPU)
             static const bool serial = getenv("RX_VK_COMPUTE_SERIAL") ? getenv("RX_VK_COMPUTE_SERIAL")[0] == '1'
                                                                      : dev.props.vendorID == 0x8086;
-            auto build = [job] {
+            auto build = [job, rstate] {
                 Program& q = const_cast<Program&>(*job);
                 VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
                 ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -6509,7 +6571,14 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
                     if (told++ < 20) logf("vk: compute pipeline of %016llx not made (%d)", (unsigned long long)q.key, (int)r);
                     q.failed = true;
                 } else {
+                    if (q.compute_pipeline) {   // (M4b: the other robustness state's, left alive: shortcut, kept for the run)
+                        q.retired_compute.push_back(q.compute_pipeline);
+                        if (retired_compute++ == 0)
+                            logf("vk: compute pipelines are made again for robust buffers %s; the old ones are kept alive",
+                                 robust_state() ? "on" : "off");
+                    }
                     q.compute_pipeline = made;
+                    q.compute_robust.store(rstate, std::memory_order_relaxed);
                 }
                 const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
                 if (ms >= 200) logf("vk: compute pipeline of %016llx: SLOW compile, %lld ms (on a worker)", (unsigned long long)q.key, (long long)ms);
@@ -6536,7 +6605,8 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
         if (p.failed || !p.compute_pipeline) SKIP_HERE();
     }
     ParLock plk(!p.compute_pipeline);
-    if (!p.compute_pipeline && !taau_key(p.key)) {   // (a stood-in network is never compiled)
+    if ((!p.compute_pipeline || (rstate >= 0 && p.compute_robust.load(std::memory_order_relaxed) != rstate)) &&
+        !taau_key(p.key)) {   // (a stood-in network is never compiled)
         pcache_init();
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -6554,6 +6624,14 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
             static std::atomic<int> told{0};
             if (told++ < 400) logf("vk: compute pipeline of %016llx: compiling", (unsigned long long)p.key);
         }
+        if (p.compute_pipeline && rstate >= 0 && p.compute_robust.load(std::memory_order_relaxed) != rstate) {
+            // (M4b: the other robustness state's, left alive: shortcut, kept for the run)
+            p.retired_compute.push_back(p.compute_pipeline);
+            if (retired_compute++ == 0)
+                logf("vk: compute pipelines are made again for robust buffers %s; the old ones are kept alive",
+                     robust_state() ? "on" : "off");
+            p.compute_pipeline = VK_NULL_HANDLE;
+        }
         if (const VkResult made = guarded_compute(pcache, &ci, &p.compute_pipeline); made != VK_SUCCESS) {
             static std::atomic<int> told{0};
             if (told++ < 20) logf("vk: compute pipeline of %016llx not made (%d)", (unsigned long long)p.key, (int)made);
@@ -6565,6 +6643,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
             const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             if (ms >= 200) logf("vk: compute pipeline of %016llx: SLOW compile, %lld ms", (unsigned long long)p.key, (long long)ms);
         }
+        p.compute_robust.store(rstate, std::memory_order_relaxed);
         st_pipeline_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
         st_pipelines++;
         pcache_built_since_save++;

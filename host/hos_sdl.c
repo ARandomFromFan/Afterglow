@@ -3,6 +3,7 @@
    out differently (both read here at their offsets: SDL_Event is 128 bytes in SDL3, 56 in SDL2). */
 #include "hos.h"
 #include "hos_sdl.h"
+#include "../gpu/vk/vk_api.h"   /* (U13: HOS_PAD_FAMILY_*) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,11 +16,11 @@ static struct {
     /* window */
     void *CreateWindow, *SetWindowPosition, *SetWindowFullscreen, *SetRelativeMouseMode, *GetPrimaryDisplay,
         *GetDesktopDisplayMode, *Vulkan_CreateSurface, *PixelSize, *GetKeyboardState, *GetMouseState, *WaitEventTimeout,
-        *PollEvent, *GetWindowSize, *LoadPNG, *SetWindowIcon, *DestroySurface;
+        *PollEvent, *GetWindowSize, *SetWindowSize, *LoadPNG, *SetWindowIcon, *DestroySurface;
     /* sound */
     void *OpenAudioDevice, *PauseAudioDevice, *OpenAudioDeviceStream, *ResumeAudioStreamDevice, *PutAudioStreamData;
     /* controllers */
-    void *PadOpen, *PadClose, *PadConnected, *PadsUpdate, *PadButton, *PadAxis, *PadName, *PadRumble;
+    void *PadOpen, *PadClose, *PadConnected, *PadsUpdate, *PadButton, *PadAxis, *PadName, *PadRumble, *PadType;
     void *GetGamepads, *GetGamepadID, *Free;   /* (SDL3) */
     void *NumJoysticks, *IsGameController, *DeviceInstanceID, *GetJoystick, *JoystickInstanceID;   /* (SDL2) */
 } f;
@@ -48,6 +49,7 @@ static int get_all(HMODULE m, int three) {
     GET(GetKeyboardState, "SDL_GetKeyboardState");
     GET(GetMouseState, "SDL_GetMouseState");
     GET(GetWindowSize, "SDL_GetWindowSize");
+    GET(SetWindowSize, "SDL_SetWindowSize");
     GET(WaitEventTimeout, "SDL_WaitEventTimeout");
     GET(PollEvent, "SDL_PollEvent");
     GET2(PadOpen, "SDL_OpenGamepad", "SDL_GameControllerOpen");
@@ -58,6 +60,7 @@ static int get_all(HMODULE m, int three) {
     GET2(PadAxis, "SDL_GetGamepadAxis", "SDL_GameControllerGetAxis");
     GET2(PadName, "SDL_GetGamepadName", "SDL_GameControllerName");
     GET2(PadRumble, "SDL_RumbleGamepad", "SDL_GameControllerRumble");
+    GET2(PadType, "SDL_GetGamepadType", "SDL_GameControllerGetType");
     if (three) {
         GET(SetWindowPosition, "SDL_SetWindowPosition");
         GET(GetPrimaryDisplay, "SDL_GetPrimaryDisplay");
@@ -240,6 +243,10 @@ uint32_t hos_sdl_mouse_buttons(void) {
 void hos_sdl_window_size(void *window, int *width, int *height) {
     if (version == 3) CALL(_Bool (*)(void *, int *, int *), GetWindowSize)(window, width, height);
     else CALL(void (*)(void *, int *, int *), GetWindowSize)(window, width, height);
+}
+void hos_sdl_set_window_size(void *window, int width, int height) {
+    if (version == 3) CALL(_Bool (*)(void *, int, int), SetWindowSize)(window, width, height);
+    else CALL(void (*)(void *, int, int), SetWindowSize)(window, width, height);
 }
 
 /* ---- events ---- */
@@ -424,5 +431,25 @@ int32_t hos_sdl_pad_id(void *pad) {
 void hos_sdl_pad_rumble(void *pad, uint16_t low, uint16_t high, uint32_t ms) {
     if (version == 3) CALL(_Bool (*)(void *, uint16_t, uint16_t, uint32_t), PadRumble)(pad, low, high, ms);
     else CALL(int (*)(void *, uint16_t, uint16_t, uint32_t), PadRumble)(pad, low, high, ms);
+}
+int hos_sdl_pad_family(void *pad) {
+    /* (U13) SDL3's list starts with SDL_GAMEPAD_TYPE_STANDARD, which SDL2 has no type for, so every type after it is one
+       up from SDL2's: the two are named here rather than passed through, as the header does for the button numbers. */
+    if (!f.PadType) return HOS_PAD_FAMILY_UNKNOWN;
+    const int t = CALL(int (*)(void *), PadType)(pad);
+    if (version == 3) {
+        switch (t) {
+        case 2: case 3: return HOS_PAD_FAMILY_XBOX;            /* XBOX360, XBOXONE */
+        case 4: case 5: case 6: return HOS_PAD_FAMILY_PLAYSTATION;   /* PS3, PS4, PS5 */
+        case 7: case 8: case 9: case 10: return HOS_PAD_FAMILY_SWITCH;   /* SWITCH_PRO, Joy-Con left, right, pair */
+        default: return HOS_PAD_FAMILY_UNKNOWN;               /* STANDARD, GAMECUBE, VIRTUAL: the Xbox letters */
+        }
+    }
+    switch (t) {
+    case 1: case 2: return HOS_PAD_FAMILY_XBOX;               /* XBOX360, XBOXONE */
+    case 3: case 4: case 5: return HOS_PAD_FAMILY_PLAYSTATION;   /* PS3, PS4, PS5 */
+    case 6: return HOS_PAD_FAMILY_SWITCH;                     /* SWITCH_PRO */
+    default: return HOS_PAD_FAMILY_UNKNOWN;                   /* UNKNOWN, VIRTUAL */
+    }
 }
 #undef CALL

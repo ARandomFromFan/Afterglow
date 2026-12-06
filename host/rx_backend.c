@@ -53,21 +53,27 @@ int nvn_gpu_vmaps(AgVkVmap *out, int max);
 uint64_t hos_reserved_cpus(void);   /* hos_thread.c */
 extern float hos_aspect_ratio;      /* hos_main.c: the guest camera aspect applied at startup, or 0 */
 uint32_t hos_pad_raw(void);         /* nn_hid.c: the gamepads and the controls, for the Insert menu */
+int hos_pad_family(void);           /* (U13) pad_sdl.c: what the first open controller is (HOS_PAD_FAMILY_*) */
 /* (afterglow) the Insert menu's FPS limit in Hz, read by nn_vi.c's vsync thread: 0 uncapped */
 volatile int hos_fps_limit = 60;
 int hos_sdl_display_modes(int *wh, int max);   /* (afterglow) the display's modes, largest first */
+int hos_posix_display_modes(int *wh, int max);   /* (M4a) the same list, cached on the thread that set SDL up */
+int hos_posix_window_resize(int width, int height);   /* (M4a) the Insert menu's size rows (HOS_LIVE_RESIZE) */
 /* (afterglow) the Insert menu's Reverb row, read by nn_audio.c every frame: 1 dry */
 volatile int hos_no_reverb = 0;
-/* (afterglow) both setters ignore calls unless the knob is set, so an ini left over from a knobs-on session cannot change
-   today's behaviour: hos_fps_limit stays 60 and the reverb stays on. The getenv is read once. */
+/* (T86) both setters are off by default, like the rest of the menu's features: HOS_FPS_LIMIT_OPT=1 and
+   HOS_REVERB_OPT=1 turn them on, so a build keeps the old fixed 60 Hz pacing and the reverb whatever an ini says. */
 static int opt_knob(void) {
     static int on = -1;
-    if (on < 0) on = getenv("HOS_FPS_LIMIT_OPT") != NULL;
+    if (on < 0) on = getenv("HOS_FPS_LIMIT_OPT") ? atoi(getenv("HOS_FPS_LIMIT_OPT")) != 0 : 0;
     return on;
 }
+/* (M7) the same decision for nn_vi.c's pacing, so the limit's writer and its reader agree: (T86) on only when
+   HOS_FPS_LIMIT_OPT is 1, the same value the menu row reads */
+int hos_fps_limit_opt_on(void) { return opt_knob(); }
 static int reverb_knob(void) {
     static int on = -1;
-    if (on < 0) on = getenv("HOS_REVERB_OPT") != NULL;
+    if (on < 0) on = getenv("HOS_REVERB_OPT") ? atoi(getenv("HOS_REVERB_OPT")) != 0 : 0;
     return on;
 }
 static void hos_set_no_reverb(int on) { if (!reverb_knob()) return; hos_no_reverb = on ? 1 : 0; }
@@ -170,13 +176,22 @@ int hos_vk_take_key_press(int key) {
 #define host_take_key_press NULL
 #endif
 
+/* (U7) a movie is playing: a romfs movie file was read within the last 750 ms (nn_fs.c) */
+int hos_movie_file_active(void);
+static int host_movie_active(void) { return hos_movie_file_active(); }
+
 static const AgVkHost vk_host = {
     AGVK_API_VERSION, host_log, hos_guest_base, hos_guest_size, hos_gpu_ptr, nvn_gpu_guest, nvn_gpu_read,
     nvn_gpu_write, host_collect, host_free_pages, host_mark_written, hos_ticks, hos_now_ns, nvn_tex_layout,
     nvn_tex_level_offset, nvn_fmt_bpb, nvn_tex_level_tiles, nvn_tex_linear_stride, nvn_depth_minus_w, hos_gpu_pools,
     hos_gpu_maps_generation, nvn_vmap_generation, hos_reserved_cpus, host_collect_in, host_guest_alloc,
     host_watch_guest_writes, hos_pad_raw, hos_binding, hos_bind, host_aspect_ratio, host_take_key_press,
-    hos_mouse_pointer, nvn_gpu_vmaps, hos_set_fps_limit, hos_sdl_display_modes, hos_set_no_reverb,
+    hos_mouse_pointer, nvn_gpu_vmaps, hos_set_fps_limit,
+    hos_posix_display_modes,   /* (M4a) the modes cached on the thread that set video up (display_sdl.c, both platforms) */
+    hos_set_no_reverb,
+    hos_posix_window_resize,   /* (M4a) the menu's Window size and Resolution rows (display_sdl.c, both platforms) */
+    host_movie_active,   /* (U7) a movie is playing: see hos_movie_file_active (nn_fs.c) */
+    hos_pad_family,      /* (U13) the Insert menu's prompts: which pad the player holds (pad_sdl.c) */
 };
 
 static const AgVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */

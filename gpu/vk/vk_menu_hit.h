@@ -8,11 +8,16 @@ namespace agvk::menu_hit {
 constexpr int kWidth = 480;
 constexpr int kTabY = 44, kTabH = 32;     // the tab strip
 constexpr int kTabSide = 85;              // either side of the tab titles: [Q / LB] and [E / RB], the previous and next tab
-constexpr int kRowGap = 8, kRowH = 28;    // the rows, from kTabY + kTabH + kRowGap
+constexpr int kRowGap = 8, kRowH = 36;    // the rows, from kTabY + kTabH + kRowGap (M1b: taller, for the value's field)
+constexpr int kRowMinH = 22;              // the shortest a row shrinks to when the window is too short for them all
+constexpr int kMenuMargin = 8;            // the menu keeps this much of the window's height free above and below it
 constexpr int kRowX = 8;                  // a row's band, kRowX in from either side
-constexpr int kValueRight = 18;           // a value ends kValueRight from the right
-constexpr int kSliderL = 200, kSliderR = 330;   // a slider row's track (Sharpness, Mouse sensitivity)
+constexpr int kValueRight = 12;           // (M1b) the value's field ends kValueRight from the right, the value centred in it
+constexpr int kFieldL = 264;              // and starts here: the name gets what is left of the field
+constexpr int kSliderL = kFieldL + 10, kSliderR = kWidth - kValueRight - 10;   // a slider's track, inside that field
 constexpr int kSliderGrab = 6;            // (a click this far past either end still takes the track's end)
+constexpr int kSliderFromBottom = 9;      // the track's height above the row's bottom: a click within kSliderGrabV of it
+constexpr int kSliderGrabV = 3;           // takes the track, the value's number above it stays the row's
 // ---- the Controls page ----
 constexpr int kCtlWidth = 600, kCtlTop = 64, kCtlRowH = 24, kCtlPad = 200, kCtlKey = 390, kCtlCellPad = 6;
 
@@ -47,6 +52,33 @@ inline void origin(int img_w, int img_h, int menu_w, int menu_h, int* x0, int* y
 }
 inline int rows_top(int s) { return (kTabY + kTabH + kRowGap) * s; }
 inline int tab_slot_w(int s, int w) { return (w - 2 * kTabSide * s) / 3; }
+/// The options page's height without its rows: the title, the tab strip, the rule under the rows and the hint line, then
+/// the help text (help_px: measure_help, the tallest one)
+inline int chrome_px(int s, int help_px) { return (kTabY + kTabH + 2 * kRowGap + 10 + 30) * s + help_px; }
+/// The rows as drawn: row_h their height, shown how many of them are, first where the shown ones start
+struct Rows {
+    int row_h = kRowH;
+    int shown = 0;
+    int first = 0;
+};
+/// The rows of a tab in a window win_h pixels high: rows the tab's count, sel the selected row, help_px the help text's
+/// height; they shrink from kRowH to kRowMinH to fit, the rest scroll, the selected row kept in the middle.
+inline Rows fit_rows(int s, int win_h, int help_px, int rows, int sel) {
+    Rows f;
+    if (rows <= 0) return f;
+    f.row_h = kRowH * s;
+    f.shown = rows;
+    const int room = win_h - 2 * kMenuMargin * s - chrome_px(s, help_px);
+    if (rows * f.row_h <= room) return f;
+    f.row_h = room / rows < kRowMinH * s ? kRowMinH * s : room / rows;   // (readable before scrolled)
+    if (rows * f.row_h > room) {
+        f.shown = room / f.row_h < 1 ? 1 : room / f.row_h;
+        const int most = rows - f.shown;
+        f.first = sel - f.shown / 2;
+        f.first = f.first < 0 ? 0 : f.first > most ? most : f.first;
+    }
+    return f;
+}
 /// A slider's value for a point along its track (lo to hi in steps of step), nearest step, held to its ends
 inline int slider_value(int permille, int lo, int hi, int step) {
     if (step <= 0 || hi <= lo) return lo;
@@ -60,11 +92,18 @@ inline int slider_permille(int v, int lo, int hi) {
     const int p = (int)((long long)(v - lo) * 1000 / (hi - lo));
     return p < 0 ? 0 : p > 1000 ? 1000 : p;
 }
+/// A row's value after one step (v is the row's value plus the step, in the row's own units): a bounded row stops at
+/// its ends, a list wraps around them (the modes' hi is their count, not the row's 63).
+inline int step_value(int v, int lo, int hi, bool bounded) {
+    if (bounded) return v < lo ? lo : v > hi ? hi : v;
+    return v > hi ? lo : v < lo ? hi : v;
+}
 
-/// The options page: (x, y) in the menu's own pixels (0, 0 its top left), w x h its size, s its scale; rows the shown
-/// tab's row count; value_l[i] the left edge of row i's value as last drawn; slider[i] whether row i has a track.
+/// The options page: (x, y) in the menu's own pixels (0, 0 its top left), w x h its size, s its scale; value_l[i] the
+/// left edge of row i's value as last drawn, slider[i] whether it has a track (a drag keeps to it, slider_drag).
 /// A drag (dragging) keeps to the track whatever the point's height: slider_drag
-inline Hit options(int x, int y, int s, int w, int h, int tabs, int rows, const int* value_l, const bool* slider) {
+inline Hit options(int x, int y, int s, int w, int h, int tabs, Rows drawn, const int* value_l,
+                   const bool* slider) {
     Hit hit;
     if (x < 0 || y < 0 || x >= w || y >= h) return hit.part = kOutside, hit;
     if (y >= kTabY * s && y < (kTabY + kTabH) * s) {
@@ -80,10 +119,13 @@ inline Hit options(int x, int y, int s, int w, int h, int tabs, int rows, const 
     }
     const int top = rows_top(s);
     if (y < top || x < kRowX * s || x >= w - kRowX * s) return hit;
-    const int i = (y - top) / (kRowH * s);
-    if (i >= rows) return hit;
+    const int k = (y - top) / drawn.row_h;
+    if (k >= drawn.shown) return hit;   // (past the shown rows: the rule and the help text)
+    const int i = drawn.first + k;
     hit.index = i;
-    if (slider && slider[i] && x >= (kSliderL - kSliderGrab) * s && x < (kSliderR + kSliderGrab) * s) {
+    const int track_y = top + k * drawn.row_h + drawn.row_h - kSliderFromBottom * s;
+    if (slider && slider[i] && x >= (kSliderL - kSliderGrab) * s && x < (kSliderR + kSliderGrab) * s &&
+        y >= track_y - kSliderGrabV * s && y <= track_y + kSliderGrabV * s) {
         hit.part = kSlider;
         const int p = (int)((long long)(x - kSliderL * s) * 1000 / ((kSliderR - kSliderL) * s));
         hit.permille = p < 0 ? 0 : p > 1000 ? 1000 : p;
