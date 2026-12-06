@@ -110,6 +110,12 @@ void checkpoints_report();
 /// VK_AMD_buffer_marker's buffer, for RX_VK_CHECKPOINTS on a device without the NV checkpoints (vk_draw.cpp)
 void buffer_markers_init();
 void coopmat_init();   // vk_coopmat.cpp (once the device is made)
+/// RX_VK_MOVIE_BOX=1: a pre-rendered film is one quad across the whole target, so an ultrawide screen
+/// stretches it. That draw is put in the target's middle 16:9 (vk_draw.cpp) and the present then takes the picture
+/// as it comes (vk_replay.cpp). 0 or unset: as before
+uint64_t movie_box_program();
+/// how many draws the film's box has been applied to (vk_replay.cpp skips the pillarbox only once it fired)
+extern std::atomic<uint64_t> movie_box_draws;
 /// A marker of another kind of GPU work (m: mirror sync, b: write-back, u: texture upload, g: GPU unswizzle; key: its
 /// pool or texture), RX_VK_CHECKPOINTS
 void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind);

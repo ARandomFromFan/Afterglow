@@ -137,6 +137,10 @@ Both knobs grow into the same 592 MiB tail behind the last pool, and are refused
 
 `HOS_MOVIE_PILLARBOX=1` pillarboxes the game's pre-rendered movies on a screen wider than 16:9: a movie frame goes in a centred 16:9 rectangle, the scene keeps the whole width. The renderer knows a movie by the game's steady reads of a `romfs:/movie/` file (a read within the last 750 ms, cleared when the file closes), so no decoder is needed. Off by default.
 
+`RX_VK_MOVIE_BOX=1` puts the film's own draw in the middle 16:9 of a screen wider than 16:9 instead of letting it stretch across the whole picture: the film keeps its aspect and the sides stay black (the present then takes the picture as it comes, so `HOS_MOVIE_PILLARBOX=1` no longer applies while the film is boxed). Off unless set.
+
+`RX_VK_UI_EDGE_FILL=1` gives the UI composite quad the whole target and stretches its u, so the two strips beside the middle 16:9 repeat the layer's edge column through a clamped sampler: a menu's dim then covers the full width, while the corridor and the film keep their edges (measured within 0.5 of 255). Off unless set.
+
 `HOS_GPARAM_FX=1` enables the effect overrides: the knob only turns the feature on, and the four `afterglow_options.ini` keys decide what is forced, each `1` by default for the game's own value and `0` to turn that effect off (`fx_vignette`, `fx_ca`, `fx_dof`, `fx_motion_blur`). With every key at `1` nothing is forced and no cache is written. At startup the host decodes the drawparam gparams, forces the keyed fields to 0 and serves the re-wrapped files from `<user>/gparam_fx`, so the game data itself is never modified. The cache is rebuilt only when a key or a source file changes. With the knob set, the overlay's Graphics page (`F1`) carries a row for each of the four keys, and the pick is read at the next boot, when the cache is built.
 
 `RX_VK_SSBO_PAIR_BARE=0` turns off the fix for one-frame flashes of the scene over the HUD (on by default): storage buffer pointers packed 8 bytes apart are bound up to the end of their pool instead of reading the next word as a size.

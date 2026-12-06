@@ -13,6 +13,7 @@
 #include <memory>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <cstdarg>
 #include <deque>
 #include <mutex>
@@ -47,6 +48,21 @@
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace agvk {
+// RX_VK_MOVIE_BOX=1: a pre-rendered film is drawn as one quad across the whole target, so an ultrawide
+// screen stretches it. Its draw is put in the target's middle 16:9 and the present leaves the picture alone
+// (vk_replay.cpp). 0 or unset: as before.
+std::atomic<uint64_t> movie_box_draws{0};
+uint64_t movie_box_program() {   // (the film program's key; 0: the knob is off)
+    static const uint64_t key = [] {
+        const char* e = getenv("RX_VK_MOVIE_BOX");
+        if (!e || !*e || strcmp(e, "0") == 0) return (uint64_t)0;
+        if (strcmp(e, "1") == 0) return (uint64_t)0x6f415798fc453f00ull;
+        return (uint64_t)strtoull(e, nullptr, 16);
+    }();
+    return key;
+}
+// whether a movie plays, as the host sees it (host/nn_fs.c: a romfs movie file read within the last 750 ms)
+static bool movie_on() { return host && host->movie_active && host->movie_active() != 0; }
 // (EvilOOT, RX_VK_DRAW_STATS: the pointer table's regions, vk_bank.cpp)
 struct PointerEntry { uint64_t addr, size; };
 const PointerEntry* pointer_table(const NvnState& s, int stage);
@@ -1648,7 +1664,7 @@ uint32_t aniso_override() {
     return n;
 }
 /// compare: the shader reads depth with a reference (a sampler without one cannot compare)
-VkSampler sampler_make(int id, bool compare);
+VkSampler sampler_make(int id, bool compare, bool clamp_edge = false);
 // (each texture of each draw found its sampler through reg_mu, a copy of the registration, a hash of it and a map lookup:
 // ~48000 times a frame at 3000 draws. Now a thread's table by id and compare, good while no sampler registration's contents
 // changed (sampler_registrations_generation). RX_VK_SAMPLER_CACHE=0: off)
@@ -1664,7 +1680,7 @@ VkSampler sampler_for(int id, bool compare) {
     e = {gen, made};
     return made;
 }
-VkSampler sampler_make(int id, bool compare) {
+VkSampler sampler_make(int id, bool compare, bool clamp_edge) {
     nvn_samp_par p{};
     if (!sampler_of(id, &p)) {
         p.minf = NVN_MIN_FILTER_LINEAR, p.magf = NVN_MAG_FILTER_LINEAR, p.lod_max = 1000.0f;
@@ -1672,6 +1688,7 @@ VkSampler sampler_make(int id, bool compare) {
         static const bool zero_tsc = !getenv("RX_VK_SLOT0_ZERO_TSC") || atoi(getenv("RX_VK_SLOT0_ZERO_TSC")) != 0;
         if (zero_tsc && id == 0) p.ws = p.wt = p.wr = NVN_WRAP_MODE_REPEAT, p.lod_max = 0.0f;
     }
+    if (clamp_edge) p.ws = p.wt = p.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE;   // (the widened UI composite's own samplers)
     uint64_t key = mix(compare ? 0xC0 : 0xAB, aniso_override());
     const uint8_t* b = reinterpret_cast<const uint8_t*>(&p);
     for (size_t i = 0; i < sizeof p; i += 8) {
@@ -1750,6 +1767,49 @@ VkSampler sampler_make(int id, bool compare) {
     vkCreateSampler(dev.device, &ci, nullptr, &sm);
     samplers.emplace(key, sm);
     return sm;
+}
+
+// the same sampler with every address mode clamped to the edge: the widened UI composite (ui_edge_rewrite) asks for u
+// outside 0..1, and only a clamp gives each strip the layer's own edge column - a repeat sampler would mirror the layer into it
+VkSampler sampler_edge_for(int id, bool compare) {
+    struct Entry { uint64_t gen; VkSampler s; };
+    static thread_local Entry table[2][4096];
+    if (id < 0 || id >= 4096) return sampler_make(id, compare, true);
+    const uint64_t gen = sampler_registrations_generation();
+    Entry& e = table[compare ? 1 : 0][id];
+    if (e.gen == gen) return e.s;
+    const VkSampler made = sampler_make(id, compare, true);
+    e = {gen, made};
+    return made;
+}
+
+
+// RX_VK_UI_EDGE_FILL=1: the UI composite quad (key 1c80fbad5154fa06 by default, RX_VK_UI_EDGE_KEY=<hex>
+// to name another) covers the middle 16:9 band only. Give it the whole target as its x and stretch its u into proportion
+// (u' = 0.5 + (u - 0.5) * w / bandw): the middle keeps its scale, and each strip asks for u outside 0..1, which the layer's
+// sampler must clamp, i.e. the strip repeats the layer's edge column - the dim when a popup is up, nothing when not.
+static bool ui_edge_fill_on() {
+    static const bool on = getenv("RX_VK_UI_EDGE_FILL") && atoi(getenv("RX_VK_UI_EDGE_FILL")) != 0;
+    return on;
+}
+static uint64_t ui_edge_key() {
+    static const uint64_t k = [] {
+        const char* e = getenv("RX_VK_UI_EDGE_KEY");
+        return e && *e ? strtoull(e, nullptr, 16) : (uint64_t)0x1c80fbad5154fa06ull;
+    }();
+    return k;
+}
+// (the layer's wrap mode decides whether the strips can repeat its edge column at all: this names it once a run)
+static void ui_edge_sampler_note(uint64_t key, uint32_t handle) {
+    static std::atomic<int> told{0};
+    if (told++ >= 4) return;
+    nvn_samp_par p{};
+    if (!sampler_of((int)(handle >> 20), &p)) {
+        logf("vk: ui edge %016llx: sampler %u not registered", (unsigned long long)key, handle >> 20);
+        return;
+    }
+    logf("vk: ui edge %016llx: sampler %u wrap %u %u %u -> u %d v %d (7 clamp to edge, 11 clamp to border)",
+         (unsigned long long)key, handle >> 20, (unsigned)p.ws, (unsigned)p.wt, (unsigned)p.wr, (int)wrap(p.ws), (int)wrap(p.wt));
 }
 
 VkImageViewType view_type(Shader::TextureType t) {
@@ -2576,7 +2636,11 @@ void build_descriptors(const NvnState& s, const Program& p) {
                                (void*)view, view ? "" : " (dummy)");
                 if (view && tex && tex->gpu_written) draw_sampled.push_back(tex);
                 if (!view) view = dummies.view[(int)vt], st_dummy_textures += handle != 0;
-                dw.imgs.push_back({sampler_for((int)(handle >> 20), d.is_depth), view, VK_IMAGE_LAYOUT_GENERAL});
+                const int edge_id = (int)(handle >> 20);
+                const bool edge_fill = ui_edge_fill_on() && p.key == ui_edge_key();
+                dw.imgs.push_back({edge_fill ? sampler_edge_for(edge_id, d.is_depth) : sampler_for(edge_id, d.is_depth), view,
+                                   VK_IMAGE_LAYOUT_GENERAL});
+                if (edge_fill) ui_edge_sampler_note(p.key, handle);
             }
             w.pImageInfo = &dw.imgs[first];
             dw.writes.push_back(w);
@@ -3208,6 +3272,24 @@ thread_local DynState last_dyn;
 thread_local bool last_dyn_valid = false;
 #define DYN_CHANGED(f) ((!last_dyn_valid || std::memcmp(&d.f, &last_dyn.f, sizeof d.f)) && (FINE_X(FC_DYN_CALLS, 1), true))
 
+// the target's middle 16:9, when the target is wider than 16:9: the band the game keeps its HUD, menus and movies in
+static bool band_of(const Targets& at, float* x, float* y, float* w, float* h) {
+    if ((uint64_t)at.width * 9 <= (uint64_t)at.height * 16) return false;
+    float bh = (float)at.height, bw = bh * 16.0f / 9.0f;
+    if (bw > (float)at.width) bw = (float)at.width;
+    *x = ((float)at.width - bw) / 2.0f, *y = 0.0f, *w = bw, *h = bh;
+    return true;
+}
+// whether a rect covers another (a couple of pixels of slack for the rounding)
+static bool rect_covers(float vx, float vy, float vw, float vh, float x, float y, float w, float h) {
+    return vx <= x + 2.0f && vy <= y + 2.0f && vx + vw >= x + w - 2.0f && vy + vh >= y + h - 2.0f;
+}
+// the draw to box: the film program's, while a movie plays (the program's key alone is not enough: the same quad
+// draws outside a movie too)
+static bool movie_box_draw() {
+    const uint64_t key = movie_box_program();
+    return key != 0 && cur_program && cur_program->key == key && movie_on();
+}
 /// The inputs a draw's dynamic state is built from. Most draws repeat the draw before them.
 bool dyn_same(const float* fp, int nf, const uint32_t* up, int nu, const uint8_t* raw, int nb, const float* cfp,
               const uint32_t* cup, const uint8_t* craw) {
@@ -3220,7 +3302,7 @@ bool dyn_same(const float* fp, int nf, const uint32_t* up, int nu, const uint8_t
         if (raw[i] != craw[i]) return false;
     return true;
 }
-constexpr int kDynF = 13, kDynU = 35;
+constexpr int kDynF = 13, kDynU = 36;
 struct DynFast {
     bool on = false;
     float fp[kDynF]{};
@@ -3247,6 +3329,12 @@ int dyn_pack(const NvnState& s, const Targets& at, VkPrimitiveTopology topo, boo
     up[19] = s.restart ? 1u : 0u, up[20] = s.raster_discard ? 1u : 0u, up[21] = s.depth_clamp ? 1u : 0u, up[22] = s.ms.a2c ? 1u : 0u;
     up[23] = (uint32_t)s.poly.cull, up[24] = (uint32_t)s.poly.front, up[25] = (uint32_t)s.poly.mode, up[26] = (uint32_t)s.poly.offset_en;
     for (int i = 0; i < 8; i++) up[27 + i] = (uint32_t)at.color_format[i];
+    {
+        // the two overrides below change the viewport the draw gets, and dyn_same only sees what is packed here
+        const bool mbox = movie_box_draw();
+        if (mbox) movie_box_draws.fetch_add(1);
+        up[35] = mbox ? 1u : 0u;
+    }
     static_assert(sizeof(s.ds) + sizeof(s.blend) + 8 <= 160);
     int atb = 0;
     std::memcpy(raw + atb, &s.ds, sizeof s.ds);
@@ -3667,6 +3755,7 @@ void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float
     vkCmdPushConstants(cmd, clear_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, rgba);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 }
+
 
 void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool depth_mask, uint32_t stencil,
                          uint32_t stencil_mask) {
@@ -5059,6 +5148,268 @@ void bind_index(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkInd
     last_ib = {b, (uint64_t)offset, (uint32_t)type, true};
 }
 
+/// the film's quad: its 4 vertices read, their x moved into the target's middle 16:9 (x' = cx + (x - cx) * bw / w,
+/// cx the target's middle), and drawn from the stream with the other attributes as they were. The present leaves the
+/// picture alone for that movie (vk_replay.cpp), so the film keeps its aspect and the sides of an ultrawide screen stay
+/// black. False: left to the ordinary path.
+bool movie_box_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at) {
+    static int logged;
+    float bx, by, bw, bh;
+    if (!band_of(at, &bx, &by, &bw, &bh)) return false;
+    if (d.indirect || d.indexed || d.instances > 1 || s.nvattr == 0 || d.count < 3 || d.count > 8) {
+        if (logged++ < 6)
+            logf("vk: movie box: not boxed (indirect %d indexed %d instances %d attrs %u count %d)", d.indirect, d.indexed,
+                 d.instances, s.nvattr, (int)d.count);
+        return false;
+    }
+    const nvn_va_st a0 = *reinterpret_cast<const nvn_va_st*>(&s.vattr[0]);
+    const uint32_t stream = a0.stream & 15, off = a0.offset & 0x3FFF;
+    const uint32_t stride = stream < 15 ? s.vstream[stream].stride : 0;
+    if (stream >= 15 || !s.vbuf[stream].address || stride < off + 8 || format_kind(vertex_format(a0.fmt)) != 0) {
+        if (logged++ < 6)
+            logf("vk: movie box: not boxed (stream %u stride %u offset %u fmt %u)", stream, stride, off, (unsigned)a0.fmt);
+        return false;
+    }
+    const uint32_t n = (uint32_t)d.count;
+    std::vector<uint8_t> raw((size_t)n * stride);
+    if (!memory_read_as_submitted(s.vbuf[stream].address + (uint64_t)d.first * stride, raw.data(), raw.size())) {
+        if (logged++ < 6) logf("vk: movie box: not boxed (its vertices unreadable)");
+        return false;
+    }
+    // the film's quad arrives in clip space (x -1.000 .. 1.000), so its x is scaled about 0 there and
+    // lands in the band: x' = x * bw / at.width, -0.743 .. 0.743, i.e. 332 .. 2252 px of a 2584 wide target. A quad whose
+    // vertices are not in clip space keeps the pixel formula (no pixel-space film quad has been seen, so that path is the
+    // untouched fallback).
+    float before[8] = {}, after[8] = {};
+    const uint32_t nv = n < 8 ? n : 8;
+    float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+    for (uint32_t i = 0; i < n; i++) {
+        const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + off);
+        xmin = std::min(xmin, q[0]), xmax = std::max(xmax, q[0]);
+        ymin = std::min(ymin, q[1]), ymax = std::max(ymax, q[1]);
+        if (i < nv) before[i] = q[0];
+    }
+    const bool ndc = xmin >= -1.001f && xmax <= 1.001f && ymin >= -1.001f && ymax <= 1.001f;
+    const float cx = ndc ? 0.0f : (float)at.width * 0.5f;
+    const float sx = bw / (float)at.width;
+    for (uint32_t i = 0; i < n; i++) {
+        float* p = reinterpret_cast<float*>(raw.data() + (size_t)i * stride + off);
+        p[0] = cx + (p[0] - cx) * sx;
+    }
+    for (uint32_t i = 0; i < nv; i++)
+        after[i] = *reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + off);
+    const bool quads = d.prim == NVN_DRAW_PRIMITIVE_QUADS;
+    const uint64_t ai = quads ? stream_alloc(6 * 4, 16) : UINT64_MAX;
+    const uint64_t av = stream_alloc((uint64_t)raw.size(), 16);
+    if (av == UINT64_MAX || (quads && ai == UINT64_MAX)) return false;
+    if (quads) {
+        const uint32_t tri[6] = {0, 1, 2, 0, 2, 3};
+        std::memcpy(cur->mapped + ai, tri, sizeof tri);
+    }
+    std::memcpy(cur->mapped + av, raw.data(), raw.size());
+    // the film's quad keeps its UVs in another stream (attr 1 in stream 1 of its 3 attributes), and this draw
+    // returns before the ordinary vertex bind: bind the whole set here, our copy in attr 0's stream and the guest's own
+    // buffers in the rest, exactly as the ordinary path binds them.
+    VkBuffer vbufs[16];
+    VkDeviceSize voffs[16], vsizes[16], vstrides[16];
+    int guest_streams = 0;
+    for (uint32_t b = 0; b < 16; b++) {
+        vbufs[b] = zero_buffer, voffs[b] = 0, vsizes[b] = 65536, vstrides[b] = 0;
+        if (b == 15 || !s.vbuf[b].address) continue;
+        const BufferRef r = gpu_buffer_bind(s.vbuf[b].address, std::max<uint64_t>(s.vbuf[b].size, 1), false);
+        if (!r) continue;
+        vbufs[b] = r.buffer, voffs[b] = r.offset;
+        vsizes[b] = s.vbuf[b].size ? s.vbuf[b].size : VK_WHOLE_SIZE;
+        vstrides[b] = s.vstream[b].stride;
+        guest_streams++;
+    }
+    vbufs[stream] = cur->stream, voffs[stream] = (VkDeviceSize)av, vsizes[stream] = (VkDeviceSize)raw.size(),
+    vstrides[stream] = stride;
+    vkCmdBindVertexBuffers2(cmd, 0, 16, vbufs, voffs, vsizes, vstrides);
+    last_vb_valid = false;   // (streams of ours are bound: the next draw binds its own)
+    static int logged_bind;
+    if (logged_bind++ < 2)
+        logf("vk: movie box: streams bound from the guest: %d (stream %u ours: offset %llu, %u B), x %.1f..%.1f pts%.1f..%.1f "
+             "clip %d", guest_streams, stream, (unsigned long long)av, (unsigned)raw.size(), xmin, xmax, ymin, ymax, ndc ? 1 : 0);
+    if (quads) {
+        bind_index(cmd, cur->stream, ai, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+    } else
+        vkCmdDraw(cmd, n, 1, 0, 0);
+    static int logged_ok;
+    if (logged_ok++ < 8)
+        logf("vk: movie box: %u vertices, x into %.0f..%.0f of %ux%u (prim %d)", n, bx, bx + bw, at.width, at.height, (int)d.prim);
+    // the guest's own x and the drawn x, then the second attribute (the UVs, when it is in the same stream and
+    // float): the guest stream is only read, so every frame must hand the same x to the rewrite; a drifting x would mean
+    // the box compounded, and a missing uv line that the quad carries its texture coordinates elsewhere.
+    static int logged_v;
+    if (logged_v++ < 10) {
+        char buf[512];
+        int k = 0;
+        for (uint32_t i = 0; i < nv && k < 380; i++)
+            k += snprintf(buf + k, sizeof buf - k, " %.3f->%.3f", before[i], after[i]);
+        logf("vk: movie box #%d: n %u stride %u off %u x%s", logged_v - 1, n, stride, off, buf);
+        const nvn_va_st a1 = s.nvattr > 1 ? *reinterpret_cast<const nvn_va_st*>(&s.vattr[1]) : a0;
+        const uint32_t s1 = a1.stream & 15, o1 = a1.offset & 0x3FFF;
+        if (s.nvattr > 1 && s1 == stream && o1 + 8 <= stride && format_kind(vertex_format(a1.fmt)) == 0) {
+            k = 0;
+            for (uint32_t i = 0; i < nv && k < 380; i++) {
+                const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + o1);
+                k += snprintf(buf + k, sizeof buf - k, " %.4f %.4f", q[0], q[1]);
+            }
+            logf("vk: movie box #%d: uv attr 1 fmt %u%s", logged_v - 1, (unsigned)a1.fmt, buf);
+        } else
+            logf("vk: movie box #%d: no uv in attr 1 (nvattr %u stream %u off %u)%s", logged_v - 1, s.nvattr, s1, o1, "");
+    }
+    return true;
+}
+
+// RX_VK_UI_EDGE_FILL=1: the UI composite quad (ui_edge_key(), 1c80fbad5154fa06 by default) covers the middle 16:9
+// band only, so the strips beside it never see the layer at all and a popup's dim stops at the band's edge. Give the quad the
+// whole target as its x and stretch its u into proportion (u' = 0.5 + (u - 0.5) * w / bw): the middle keeps its own scale, and
+// each strip asks for u outside 0..1, which the layer's sampler must clamp (sampler_edge_for) so it repeats the layer's own edge
+// column - the dim when a popup is up, nothing when it is not.
+bool ui_edge_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at, uint64_t key) {
+    static int logged;
+    float bx, by, bw, bh;
+    if (!band_of(at, &bx, &by, &bw, &bh)) return false;
+    if (d.indirect || d.indexed || d.instances > 1 || s.nvattr == 0 || d.count < 4 || d.count > 8) {
+        if (logged++ < 6)
+            logf("vk: ui edge: not widened (indirect %d indexed %d instances %d attrs %u count %d)", d.indirect, d.indexed,
+                 d.instances, s.nvattr, (int)d.count);
+        return false;
+    }
+    const nvn_va_st a0 = *reinterpret_cast<const nvn_va_st*>(&s.vattr[0]);
+    const uint32_t s0 = a0.stream & 15, o0 = a0.offset & 0x3FFF;
+    const uint32_t stride = s0 < 15 ? s.vstream[s0].stride : 0;
+    if (s0 >= 15 || !s.vbuf[s0].address || stride < o0 + 8 || format_kind(vertex_format(a0.fmt)) != 0) {
+        if (logged++ < 6) logf("vk: ui edge: not widened (stream %u stride %u offset %u fmt %u)", s0, stride, o0, (unsigned)a0.fmt);
+        return false;
+    }
+    const uint32_t n = (uint32_t)d.count;
+    std::vector<uint8_t> raw((size_t)n * stride);
+    if (!memory_read_as_submitted(s.vbuf[s0].address + (uint64_t)d.first * stride, raw.data(), raw.size())) {
+        if (logged++ < 6) logf("vk: ui edge: not widened (its vertices unreadable)");
+        return false;
+    }
+    float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+    for (uint32_t i = 0; i < n; i++) {
+        const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + o0);
+        xmin = std::min(xmin, q[0]), xmax = std::max(xmax, q[0]);
+        ymin = std::min(ymin, q[1]), ymax = std::max(ymax, q[1]);
+    }
+    // (the composite's x is already the band in clip space (-0.743 .. 0.743 of a 2584 wide target), and widening anything
+    // else would stretch the layer instead of filling the strips)
+    const float hw = bw / (float)at.width;
+    if (xmax < hw - 0.02f || xmax > hw + 0.02f || xmin < -hw - 0.02f || xmin > -hw + 0.02f) {
+        if (logged++ < 6) logf("vk: ui edge: not widened (x %.4f..%.4f y %.4f..%.4f is not the band +-%.4f)", xmin, xmax, ymin, ymax, hw);
+        return false;
+    }
+    // (the u: whichever float attribute carries a 0..1 range of its own - the layer's texture coordinates, in attr 0's stream or
+    // another one. Not found: nothing is widened, since a stretch without the matching u would blow the middle up too)
+    uint32_t ui = 0xffffffffu, su = 0, ou = 0, stru = 0;
+    std::vector<uint8_t> rawu;
+    for (uint32_t j = 1; j < s.nvattr && j < 16; j++) {
+        const nvn_va_st aj = *reinterpret_cast<const nvn_va_st*>(&s.vattr[j]);
+        const uint32_t sj = aj.stream & 15, oj = aj.offset & 0x3FFF;
+        const uint32_t stj = sj < 15 ? s.vstream[sj].stride : 0;
+        if (sj >= 15 || !s.vbuf[sj].address || oj + 8 > stj || format_kind(vertex_format(aj.fmt)) != 0) continue;
+        std::vector<uint8_t> r2((size_t)n * stj);
+        if (!memory_read_as_submitted(s.vbuf[sj].address + (uint64_t)d.first * stj, r2.data(), r2.size())) continue;
+        float lo = 1e9f, hi = -1e9f;
+        for (uint32_t i = 0; i < n; i++) {
+            const float* q = reinterpret_cast<const float*>(r2.data() + (size_t)i * stj + oj);
+            lo = std::min(lo, q[0]), hi = std::max(hi, q[0]);
+        }
+        if (lo < -0.01f || hi > 1.01f || hi - lo < 0.99f) continue;
+        ui = j, su = sj, ou = oj, stru = stj, rawu.swap(r2);
+        break;
+    }
+    if (ui == 0xffffffffu)   // (no attribute describes it: scan the rest of attr 0's stride for a float in 0..1 of its own)
+        for (uint32_t oq = o0 + 8; oq + 8 <= stride; oq += 4) {
+            float lo = 1e9f, hi = -1e9f;
+            for (uint32_t i = 0; i < n; i++) {
+                const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + oq);
+                lo = std::min(lo, q[0]), hi = std::max(hi, q[0]);
+            }
+            if (lo < -0.01f || hi > 1.01f || hi - lo < 0.99f) continue;
+            ui = 0, su = s0, ou = oq, stru = stride;
+            break;
+        }
+    static int logged_attrs;
+    if (logged_attrs++ < 2) {
+        char buf[512];
+        int k = 0;
+        for (uint32_t j = 0; j < s.nvattr && j < 16 && k < 400; j++) {
+            const nvn_va_st aj = *reinterpret_cast<const nvn_va_st*>(&s.vattr[j]);
+            k += snprintf(buf + k, sizeof buf - k, " %u:%u+%u/%u", j, aj.stream & 15, aj.offset & 0x3FFF, (unsigned)aj.fmt);
+        }
+        logf("vk: ui edge %016llx: attrs%s (nvattr %u stride %u count %u) u attr %d stream %u +%u stride %u", (unsigned long long)key,
+             buf, s.nvattr, stride, n, ui == 0xffffffffu ? -1 : (int)ui, su, ou, stru);
+    }
+    if (ui == 0xffffffffu) {
+        if (logged++ < 6) logf("vk: ui edge: not widened (no 0..1 attribute carries its u)");
+        return false;
+    }
+    const float kx = (float)at.width / bw;
+    for (uint32_t i = 0; i < n; i++) {
+        float* q = reinterpret_cast<float*>(raw.data() + (size_t)i * stride + o0);
+        q[0] *= kx;
+        if (su == s0) {
+            float* u = reinterpret_cast<float*>(raw.data() + (size_t)i * stride + ou);
+            u[0] = 0.5f + (u[0] - 0.5f) * kx;
+        }
+    }
+    if (su != s0)
+        for (uint32_t i = 0; i < n; i++) {
+            float* u = reinterpret_cast<float*>(rawu.data() + (size_t)i * stru + ou);
+            u[0] = 0.5f + (u[0] - 0.5f) * kx;
+        }
+    const bool quads = d.prim == NVN_DRAW_PRIMITIVE_QUADS;
+    const uint64_t ai = quads ? stream_alloc(6 * 4, 16) : UINT64_MAX;
+    const uint32_t nrew = su != s0 ? 2u : 1u;
+    uint32_t rstream[2] = {s0, su}, rstride[2] = {stride, stru};
+    std::vector<uint8_t>* rdata[2] = {&raw, &rawu};
+    uint64_t av[2] = {UINT64_MAX, UINT64_MAX};
+    for (uint32_t b = 0; b < nrew; b++) {
+        av[b] = stream_alloc((uint64_t)rdata[b]->size(), 16);
+        if (av[b] == UINT64_MAX || (quads && ai == UINT64_MAX)) return false;
+        std::memcpy(cur->mapped + av[b], rdata[b]->data(), rdata[b]->size());
+    }
+    if (quads) {
+        const uint32_t tri[6] = {0, 1, 2, 0, 2, 3};
+        std::memcpy(cur->mapped + ai, tri, sizeof tri);
+    }
+    VkBuffer vbufs[16];
+    VkDeviceSize voffs[16], vsizes[16], vstrides[16];
+    int guest_streams = 0;
+    for (uint32_t b = 0; b < 16; b++) {
+        vbufs[b] = zero_buffer, voffs[b] = 0, vsizes[b] = 65536, vstrides[b] = 0;
+        if (b == 15 || !s.vbuf[b].address) continue;
+        const BufferRef r = gpu_buffer_bind(s.vbuf[b].address, std::max<uint64_t>(s.vbuf[b].size, 1), false);
+        if (!r) continue;
+        vbufs[b] = r.buffer, voffs[b] = r.offset;
+        vsizes[b] = s.vbuf[b].size ? s.vbuf[b].size : VK_WHOLE_SIZE;
+        vstrides[b] = s.vstream[b].stride;
+        guest_streams++;
+    }
+    for (uint32_t b = 0; b < nrew; b++)
+        vbufs[rstream[b]] = cur->stream, voffs[rstream[b]] = (VkDeviceSize)av[b], vsizes[rstream[b]] = (VkDeviceSize)rdata[b]->size(),
+        vstrides[rstream[b]] = rstride[b];
+    vkCmdBindVertexBuffers2(cmd, 0, 16, vbufs, voffs, vsizes, vstrides);
+    last_vb_valid = false;   // (streams of ours are bound: the next draw binds its own)
+    if (quads) {
+        bind_index(cmd, cur->stream, ai, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+    } else
+        vkCmdDraw(cmd, n, 1, 0, 0);
+    static int logged_ok;
+    if (logged_ok++ < 6)
+        logf("vk: ui edge %016llx: %u vertices widened, x %.4f..%.4f -> -1..1 (x%g), u attr %u stream %u x%g, streams bound from the "
+             "guest %d (prim %d)", (unsigned long long)key, n, xmin, xmax, kx, ui, su, kx, guest_streams, (int)d.prim);
+    return true;
+}
+
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     PROF(PROF_DRAW);
     FINE_N(FC_DRAWS, 1);
@@ -5653,6 +6004,14 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (g_fine) fine_ns[FT_VERTEX] += prof_now() - fine_vertex_t0;
     const VkIndexType itype = d.itype == 0 ? VK_INDEX_TYPE_UINT8_EXT : d.itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     if (d.indexed && d.itype == 0 && !dev.index_uint8) SKIP_HERE();
+    if (ui_edge_fill_on() && p.key == ui_edge_key() && ui_edge_rewrite(cmd, s, d, at, p.key)) {
+        st_draws++, pass.draws++;
+        return;
+    }
+    if (movie_box_draw() && movie_box_rewrite(cmd, s, d, at)) {
+        st_draws++, pass.draws++;
+        return;
+    }
     if (d.prim == NVN_DRAW_PRIMITIVE_QUADS) {   // (quads as two triangles each: indices made in the stream)
         if (d.indirect || d.count < 4) SKIP_HERE();
         const uint32_t quads = (uint32_t)d.count / 4, unit = d.itype == 0 ? 1 : d.itype == 1 ? 2 : 4;

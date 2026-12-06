@@ -3120,9 +3120,16 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     // (U7) HOS_MOVIE_PILLARBOX=1: a pre-rendered movie is drawn across the whole picture, so an ultrawide screen stretches it. Only
     // a movie is playing (host/nn_fs.c): such frames go in the middle 16:9, the scene keeps the whole width.
     static const bool pillarbox = getenv("HOS_MOVIE_PILLARBOX") && atoi(getenv("HOS_MOVIE_PILLARBOX")) != 0;
+    // RX_VK_MOVIE_BOX: the film's draw is boxed inside the target (vk_draw.cpp), so pillarboxing the picture here as well
+    // would squeeze it twice: the picture goes as it comes, the film's own side bars included.
+    const bool movie_on = host && host->movie_active && host->movie_active() != 0;
+    static uint64_t box_seen;
+    static bool boxed_movie;
+    if (!movie_on) boxed_movie = false;
+    else if (movie_box_program() != 0 && movie_box_draws.load() != box_seen) boxed_movie = true;   // (it drew this movie)
+    box_seen = movie_box_draws.load();
     const uint32_t dw = dev.swap_extent.width, dh = dev.swap_extent.height;
-    const bool movie = pillarbox && host && host->movie_active && host->movie_active() != 0 &&
-                       (uint64_t)dw * 9 > (uint64_t)dh * 16;
+    const bool movie = pillarbox && movie_on && !boxed_movie && (uint64_t)dw * 9 > (uint64_t)dh * 16;
     const bool preserve_stretch = !movie && host && host->aspect_ratio && host->aspect_ratio() > 1.0f;
     PresentRect rect = present_rect(sw, sh, crop, dw, dh, preserve_stretch);
     static bool logged_movie;
