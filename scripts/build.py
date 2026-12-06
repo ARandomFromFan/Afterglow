@@ -2,6 +2,7 @@
 """Build duskbloods_game native executable from lifted C and host runtime."""
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import shutil
 import subprocess
@@ -57,9 +58,11 @@ def read_depfile(depfile):
     return deps
 
 
-def needs_build(src, obj, force=False):
-    """True when obj must be recompiled: source newer, object missing, depfile
-    missing, or any header listed in the depfile missing or newer than obj."""
+def needs_build(src, obj, force=False, key=None):
+    """True when obj must be recompiled: source newer, object missing, depfile missing, or any header listed in the
+    depfile missing or newer than obj. An object stamped with its key is up to date: a seeded .d names another tree."""
+    if key and not force and os.path.exists(obj) and stamp_ok(obj, key):
+        return False
     if force or not os.path.exists(obj):
         return True
     if not os.path.exists(src) or os.path.getmtime(src) > os.path.getmtime(obj):
@@ -75,6 +78,119 @@ def needs_build(src, obj, force=False):
         except OSError:
             return True
     return False
+
+
+# ---- content-keyed object cache (AFTERGLOW_OBJCACHE=<dir>, off by default) ---------------
+# From Hookshot nx2/build.py (GPL-3.0, LICENSE): object_key, the <obj>.sha1 stamp, cache_put. Unset = today.
+OBJ_CACHE = os.environ.get("AFTERGLOW_OBJCACHE", "")
+HEADER_EXTS = (".h", ".hpp", ".hh", ".hxx", ".inc", ".inl", ".ipp", ".tpp")
+ROOTS = ()      # (set in main: the tree's own path prefixes, normalized out of the flags)
+
+
+def sha1_of(*parts):
+    h = hashlib.sha1(usedforsecurity=False)
+    for p in parts:
+        h.update(p)
+    return h.hexdigest()
+
+
+def flag_text(flags):
+    """The flags with this tree's own paths normalized, so two work dirs build the key: include paths stay
+    (a moved toolchain or a new -I still changes the key, only the tree's location does not)."""
+    out = []
+    for f in flags:
+        for r in ROOTS:
+            f = f.replace(r, "<root>")
+        out.append(f)
+    return " ".join(out)
+
+
+def header_text(dirs):
+    """Every header under the include dirs, by relative name and contents, recursively: host/posix, third_party/ooz
+    and stb keep them in subdirectories, and a depfile is not an option (a fresh dir has none, a seed names another)."""
+    h = hashlib.sha1(usedforsecurity=False)
+    for d in dirs:
+        for root, subdirs, files in os.walk(d):
+            subdirs.sort()
+            for n in sorted(files):
+                if not n.lower().endswith(HEADER_EXTS):
+                    continue
+                p = os.path.join(root, n)
+                try:
+                    with open(p, "rb") as f:
+                        h.update(os.path.relpath(p, d).encode() + b"\0" + f.read() + b"\0")
+                except OSError:
+                    continue
+    return h.hexdigest().encode()
+
+
+def object_key(src, flags, dep_dirs):
+    """What an object depends on: the source the build compiles (a hooked chunk's spliced copy), the flags, the
+    headers. None when the source cannot be read (the compile then fails with the real reason)."""
+    try:
+        with open(src, "rb") as f:
+            content = f.read()
+    except OSError:
+        return None
+    return sha1_of(content, b"\0", flag_text(flags).encode(), b"\0", header_text(dep_dirs))
+
+
+def job_key(src, flags, dep_dirs):
+    """The key for a job when the cache is on, else None: unset means every path below is skipped."""
+    return object_key(src, flags, dep_dirs) if OBJ_CACHE else None
+
+
+def cache_path(key):
+    return os.path.join(OBJ_CACHE, key + ".o")
+
+
+def stamp_ok(obj, key):
+    try:
+        with open(obj + ".sha1") as f:
+            return f.read().strip() == key
+    except OSError:
+        return False
+
+
+def write_stamp(obj, key):
+    with open(obj + ".sha1", "w") as f:
+        f.write(key)
+
+
+def cache_put(obj, key):
+    """Copy the object into the cache under its key. Never a hard link (clang truncates -o in place, so a linked
+    entry would be corrupted by the next recompile), never a half-written name (it appears by rename)."""
+    os.makedirs(OBJ_CACHE, exist_ok=True)
+    dst = cache_path(key)
+    if os.path.exists(dst):
+        return
+    tmp = dst + ".tmp%d" % os.getpid()
+    shutil.copyfile(obj, tmp)
+    os.replace(tmp, dst)
+
+
+def cache_get(obj, key):
+    """Put the cached object in place; True when there was one."""
+    src = cache_path(key)
+    if not os.path.exists(src):
+        return False
+    tmp = obj + ".tmp%d" % os.getpid()
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, obj)
+    return True
+
+
+def compile_job(cmd, src, obj, key, force=False):
+    """compile_file, but a cache hit is not compiled and a compile is stored (both only when the knob is on).
+    --force recompiles: seeding would hand back the very object force is asked to replace."""
+    if key and not force and cache_get(obj, key):
+        write_stamp(obj, key)
+        return "seeded", src, None, 0.0
+    ok, src, err, elap = compile_file(cmd, src, obj)
+    if ok and key:
+        write_stamp(obj, key)
+        cache_put(obj, key)
+    return ("compiled" if ok else "failed"), src, err, elap
 
 
 # ---- ENTRY_HOOK(addr) (host/hos.h:44-47): splice `if (entry_0x<addr>(c)) return;` into the lifted function --------
@@ -311,6 +427,10 @@ def main():
                 pass
         os.makedirs(obj_dir, exist_ok=True)
     exe_path = os.path.join(args.work, "duskbloods_game.exe" if win else "duskbloods_game")
+    global ROOTS
+    ROOTS = tuple(sorted((args.work, os.path.dirname(os.path.abspath(args.host))), key=len, reverse=True))
+    if OBJ_CACHE:
+        print(f"Object cache: {os.path.abspath(OBJ_CACHE)}")
 
     # ENTRY_HOOK(addr) (host/hos.h:44-47): a host function called at the entry of a lifted function. The chunk that
     # holds f_<addr> is copied under build/sa/gen_hooked and the call is spliced into the copy, so exactly that one
@@ -422,20 +542,21 @@ def main():
             "-MD", "-MF", o + ".d",
             "-c", src, "-o", o
         ]
-        all_jobs.append((cmd, src, o))
+        all_jobs.append((cmd, src, o, job_key(src, cc_bin + chunk_cflags, [gen_dir])))
 
     # 2. Gen helpers
     for s in gen_helper_srcs:
         base = os.path.splitext(os.path.basename(s))[0]
         o = os.path.join(obj_dir, base + ".o")
-        cmd = [
+        gen_flags = [
             *cc_bin, "-O1", "-g0",
             "-I" + gen_dir,
-        ] + wt_flags + [
+        ] + wt_flags
+        cmd = gen_flags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
         ]
-        all_jobs.append((cmd, s, o))
+        all_jobs.append((cmd, s, o, job_key(s, gen_flags, [gen_dir])))
 
     # 3. Host sources
     for s in host_srcs:
@@ -443,8 +564,8 @@ def main():
         if "posix" in s:
             base = "posix_" + base
         o = os.path.join(obj_dir, base + ".o")
-        cmd = cc_bin + [
-            "-O2", "-g0",
+        host_flags = [
+            *cc_bin, "-O2", "-g0",
             "-I" + gen_dir,
             "-I" + args.host,
             *([] if win else ["-I" + os.path.join(args.host, "posix")]),
@@ -452,11 +573,14 @@ def main():
             *(["-D_WIN32_WINNT=0x0A00"] if win else ["-D_GNU_SOURCE"]),
             build_vk.version_flag(os.path.dirname(os.path.abspath(args.host))),   # (the log's first line names the
             # same build the menu's header does: the host is <repo>/host)
-        ] + wt_flags + pkg_cflags + [
+        ] + wt_flags + pkg_cflags
+        cmd = host_flags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
         ]
-        all_jobs.append((cmd, s, o))
+        all_jobs.append((cmd, s, o, job_key(s, host_flags, [
+            gen_dir, args.host, os.path.join(args.host, "posix"),
+            os.path.join(os.path.dirname(args.host), "third_party", "stb")])))
 
     # 4. C++ (the ooz decoder half): kraken.cpp carries its own main(), renamed so it does not clash
     for s_cpp in host_cpp + ooz_srcs:
@@ -466,23 +590,24 @@ def main():
                       "-I" + ooz_dir, "-I" + args.host, "-I" + gen_dir]
         if s_cpp in ooz_srcs:
             cpp_cflags.append("-Dmain=ooz_vendored_main_unused")
-        cmd = cxx_bin + cpp_cflags + wt_flags + [
+        cpp_all = cpp_cflags + wt_flags
+        cmd = cxx_bin + cpp_all + [
             "-MD", "-MF", o + ".d",
             "-c", s_cpp, "-o", o
         ]
-        all_jobs.append((cmd, s_cpp, o))
+        all_jobs.append((cmd, s_cpp, o, job_key(s_cpp, cxx_bin + cpp_all, [ooz_dir, args.host, gen_dir])))
 
     # Filter needed compilations
     to_compile = []
     all_objs = []
-    for cmd, s, o in all_jobs:
+    for cmd, s, o, key in all_jobs:
         all_objs.append(o)
-        if needs_build(s, o, args.force):
-            to_compile.append((cmd, s, o))
+        if needs_build(s, o, args.force, key):
+            to_compile.append((cmd, s, o, key))
 
     if args.dry_run:
         print(f"Dry run ({args.chunk_opt}): {len(all_jobs)} targets, obj_dir={obj_dir}")
-        for cmd, s, o in all_jobs:
+        for cmd, s, o, key in all_jobs:
             print(" ".join(cmd))
         return
 
@@ -493,15 +618,18 @@ def main():
         completed = 0
         total = len(to_compile)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-            futs = {ex.submit(compile_file, cmd, s, o): s for cmd, s, o in to_compile}
+            futs = {ex.submit(compile_job, cmd, s, o, key, args.force): s for cmd, s, o, key in to_compile}
             for fut in concurrent.futures.as_completed(futs):
-                ok, s, err, elap = fut.result()
+                how, s, err, elap = fut.result()
                 completed += 1
                 bname = os.path.basename(s)
-                if not ok:
+                if how == "failed":
                     print(f"\n[FAIL] {bname} failed ({elap:.1f}s):\n{err}", file=sys.stderr)
                     sys.exit(1)
-                print(f"[{completed:3d}/{total:3d}] Compiled {bname:20s} in {elap:.1f}s")
+                if how == "seeded":
+                    print(f"[{completed:3d}/{total:3d}] Seeded   {bname:20s} from cache")
+                else:
+                    print(f"[{completed:3d}/{total:3d}] Compiled {bname:20s} in {elap:.1f}s")
         print(f"Compilation finished in {time.time() - t0:.1f}s")
 
     # Link executable
