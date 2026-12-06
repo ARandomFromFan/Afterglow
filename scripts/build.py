@@ -192,6 +192,57 @@ def compile_job(cmd, src, obj, key, force=False):
         cache_put(obj, key)
     return ("compiled" if ok else "failed"), src, err, elap
 
+# ---- (T137) a chunk object carries the ENTRY_HOOKs it was compiled with ---------------------------------------
+# The spliced copy's stamp line is only read when the copy is regenerated: needs_build() compares the plain chunk
+# with an object the copy produced, and mtime answers "up-to-date" for a chunk whose hooks have since gone. The link
+# then keeps the old entry_0x<addr> call -- undefined when the hook was dropped, silently wrong when it moved. Every
+# chunk object records its own hook set (the addresses and the md5 of the host .c that defines each call) in
+# <obj>.hookkey beside the .o, so a changed set recompiles exactly the chunks whose calls changed.
+HOOKKEY_SUFFIX = ".hookkey"
+
+
+def _host_file_md5(where):
+    """md5 of the host .c named by a collect_entry_hooks() "file:line" value; "missing" when it cannot be read."""
+    path = where.rsplit(":", 1)[0]
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.md5(fh.read()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def hook_keys(located, hooks):
+    """{chunk basename: key} for the chunks an ENTRY_HOOK writes into. One line per call: the address and the md5 of
+    the host file that defines it, so a dropped hook, a moved hook or an edited definer moves the key of exactly that
+    chunk. A chunk with no call is absent, i.e. its key is ""."""
+    by_chunk = {}
+    for addr, (path, _line) in located.items():
+        base = os.path.splitext(os.path.basename(path))[0]
+        by_chunk.setdefault(base, []).append("H 0x%08x %s" % (addr, _host_file_md5(hooks[addr])))
+    return {base: "\n".join(sorted(lines)) for base, lines in by_chunk.items()}
+
+
+def read_hook_key(obj):
+    """The key <obj>.hookkey records, or None when the object carries none: an object older than the key, i.e. one
+    whose hook set is unknown."""
+    try:
+        with open(obj + HOOKKEY_SUFFIX) as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def write_hook_key(obj, key):
+    with open(obj + HOOKKEY_SUFFIX, "w") as fh:
+        fh.write(key)
+
+
+def needs_build_hooked(src, obj, key, force=False, cache_key=None):
+    """needs_build() plus the chunk's hook key: an object built from a spliced copy is rebuilt when its key no longer
+    matches, even though its mtime and depfile say up-to-date. A missing key is unknown, so it rebuilds once -- the
+    object cannot say which calls it carries."""
+    return needs_build(src, obj, force, cache_key) or read_hook_key(obj) != key
+
 
 # ---- ENTRY_HOOK(addr) (host/hos.h:44-47): splice `if (entry_0x<addr>(c)) return;` into the lifted function --------
 # The hook body is ordinary host code (the macro makes `int entry_0x<addr>(Ctx *c)`); build.py only has to call it at
@@ -251,9 +302,10 @@ def locate_entry_functions(gen_dir, addrs):
     return out
 
 
-def build_hooked_chunks(gen_dir, hook_dir, hooks):
+def build_hooked_chunks(gen_dir, hook_dir, hooks, located=None):
     """{chunk basename: spliced copy} for the chunks that carry an entry hook."""
-    located = locate_entry_functions(gen_dir, sorted(hooks))
+    if located is None:                                    # (T137) one locate pass feeds the copies and the keys
+        located = locate_entry_functions(gen_dir, sorted(hooks))
     os.makedirs(hook_dir, exist_ok=True)
     by_chunk = {}
     for addr, (path, line) in located.items():
@@ -437,8 +489,12 @@ def main():
     # chunk recompiles (needs_build sees the copy) and the object name, hence the link order, is unchanged.
     hooked_chunks = {}
     entry_hooks = collect_entry_hooks([args.host, os.path.join(args.host, "posix")])
+    # (T137) one locate pass feeds both the spliced copies and the per-chunk keys the objects record
+    located = locate_entry_functions(gen_dir, sorted(entry_hooks)) if entry_hooks else {}
+    keys = hook_keys(located, entry_hooks)
     if entry_hooks:
-        hooked_chunks = build_hooked_chunks(gen_dir, os.path.join(build_dir, "gen_hooked"), entry_hooks)
+        hooked_chunks = build_hooked_chunks(gen_dir, os.path.join(build_dir, "gen_hooked"), entry_hooks,
+                                            located=located)
     # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB is set.
     hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), hooked_chunks))
 
@@ -542,7 +598,8 @@ def main():
             "-MD", "-MF", o + ".d",
             "-c", src, "-o", o
         ]
-        all_jobs.append((cmd, src, o, job_key(src, cc_bin + chunk_cflags, [gen_dir])))
+        all_jobs.append((cmd, src, o, job_key(src, cc_bin + chunk_cflags, [gen_dir]), keys.get(base, "")))
+        # (T137: the 5th field is the chunk's hook key; every other job has 4)
 
     # 2. Gen helpers
     for s in gen_helper_srcs:
@@ -600,15 +657,18 @@ def main():
     # Filter needed compilations
     to_compile = []
     all_objs = []
-    for cmd, s, o, key in all_jobs:
+    for job in all_jobs:
+        cmd, s, o, key = job[:4]
+        hkey = job[4] if len(job) > 4 else None          # (T137) a chunk job carries its hook key
         all_objs.append(o)
-        if needs_build(s, o, args.force, key):
-            to_compile.append((cmd, s, o, key))
+        fresh = needs_build(s, o, args.force, key) if hkey is None else needs_build_hooked(s, o, hkey, args.force, key)
+        if fresh:
+            to_compile.append((cmd, s, o, key, hkey))
 
     if args.dry_run:
         print(f"Dry run ({args.chunk_opt}): {len(all_jobs)} targets, obj_dir={obj_dir}")
-        for cmd, s, o, key in all_jobs:
-            print(" ".join(cmd))
+        for job in all_jobs:
+            print(" ".join(job[0]))
         return
 
     print(f"Total compilation targets: {len(all_jobs)} ({len(to_compile)} to rebuild, {len(all_jobs) - len(to_compile)} up-to-date)")
@@ -618,14 +678,18 @@ def main():
         completed = 0
         total = len(to_compile)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-            futs = {ex.submit(compile_job, cmd, s, o, key, args.force): s for cmd, s, o, key in to_compile}
+            futs = {ex.submit(compile_job, cmd, s, o, key, args.force): (s, o, hkey)
+                    for cmd, s, o, key, hkey in to_compile}
             for fut in concurrent.futures.as_completed(futs):
                 how, s, err, elap = fut.result()
+                s, o, hkey = futs[fut]      # (T137) the job's object and hook key, for the record written below
                 completed += 1
                 bname = os.path.basename(s)
                 if how == "failed":
                     print(f"\n[FAIL] {bname} failed ({elap:.1f}s):\n{err}", file=sys.stderr)
                     sys.exit(1)
+                if hkey is not None:
+                    write_hook_key(o, hkey)     # (T137) only an object that built records its hook set
                 if how == "seeded":
                     print(f"[{completed:3d}/{total:3d}] Seeded   {bname:20s} from cache")
                 else:
